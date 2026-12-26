@@ -1,0 +1,53 @@
+# Self-Heal Harness configuration for the Demo Billing & Rate-Limiter Service
+project_name: billing-demo-service
+state_dir: .self-heal
+worktree_dir: .self-heal/worktrees
+base_ref: HEAD
+adapter: demo
+keep_worktree_for_review: true
+commit_verified_fix: true
+
+guardrails:
+  max_files: 4
+  max_changed_lines: 120
+  max_net_assertion_removals: 0
+
+circuit_breaker:
+  max_attempts_per_fingerprint: 2
+  cooldown_seconds: 0
+  max_total_dispatches: 6
+  budget_window_seconds: 86400
+  escalate_on_post_fix_recurrence: true
+  recurrence_escalation_threshold: 3
+
+checks:
+  - id: unit-tests
+    kind: shell
+    name: Billing & Rate-Limiter Unit Suite
+    timeout_seconds: 30
+    params:
+      command: ["{python}", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+  - id: quote-contract
+    kind: contract
+    name: Public Billing Quote JSON Contract
+    timeout_seconds: 15
+    params:
+      command: ["{python}", "-m", "billing_service.app"]
+      required_fields:
+        - schema_version
+        - plan_id
+        - units
+        - subtotal
+        - discounted_subtotal
+        - tax
+        - total
+        - currency
+      field_types:
+        schema_version: string
+        units: integer
+        total: number
+        currency: string
+      exact_values:
+        schema_version: billing-quote/v1
+        currency: USD
