@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agentic Self-Heal Harness — Studio Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">SH</div>
+      <div>
+        <div class="brand-title">Agentic Self-Heal Harness</div>
+        <div class="brand-sub" id="projectMeta">Loading workspace...</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button class="btn btn-subtle" id="btnVerify" title="Run verification suite and archive evidence">Verify</button>
+      <button class="btn btn-primary" id="btnInjectFixable" title="Inject a real logic bug and run the full 6-stage worktree self-heal loop">
+        Inject Bug &amp; Auto-Heal
+      </button>
+      <button class="btn btn-danger-outline" id="btnInjectStubborn" title="Inject an unfixable conflict to watch the Circuit Breaker trip">
+        Trip Circuit Breaker
+      </button>
+      <button class="btn btn-subtle" id="btnResetDemo" title="Reset interactive demo sandbox">Reset Demo</button>
+      <button class="btn btn-icon" id="btnTheme" title="Toggle Dark / Light Theme" aria-label="Toggle theme">Theme</button>
+    </div>
+  </header>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <main class="shell">
+    <!-- Unified KPI Strip -->
+    <section class="kpi-strip" aria-label="Key metrics">
+      <article class="kpi-card">
+        <div class="kpi-label">Total Runs</div>
+        <div class="kpi-value" id="kpiTotalRuns">0</div>
+        <div class="kpi-foot" id="kpiRunsSplit">0 pass / 0 fail</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Pass Rate</div>
+        <div class="kpi-value" id="kpiPassRate">100%</div>
+        <div class="kpi-foot">Archived evidence ratio</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Active Tickets</div>
+        <div class="kpi-value" id="kpiActive">0</div>
+        <div class="kpi-foot">Queued / Running / Verifying</div>
+      </article>
+      <article class="kpi-card kpi-amber">
+        <div class="kpi-label">Pending Review</div>
+        <div class="kpi-value" id="kpiPendingReview">0</div>
+        <div class="kpi-foot">Verified in isolated worktrees</div>
+      </article>
+      <article class="kpi-card kpi-crimson">
+        <div class="kpi-label">Breaker Trips</div>
+        <div class="kpi-value" id="kpiBreakerTrips">0</div>
+        <div class="kpi-foot" id="kpiNeedsDecision">0 needs decision</div>
+      </article>
+    </section>
+
+    <!-- 30-Run Visual Health Timeline -->
+    <section class="panel timeline-panel">
+      <div class="panel-head">
+        <div>
+          <h2>30-Run Verification Health Timeline</h2>
+          <span class="muted">Click any bar to inspect its immutable, redacted Evidence Bundle.</span>
+        </div>
+        <div class="legend">
+          <span class="dot dot-pass"></span>Pass
+          <span class="dot dot-fail"></span>Fail
+          <span class="dot dot-empty"></span>Empty
+        </div>
+      </div>
+      <div class="timeline-bars" id="timelineBars" role="list"></div>
+      <div class="evidence-drawer hidden" id="evidenceDrawer"></div>
+    </section>
+
+    <!-- Primary Two-Column Studio Grid -->
+    <section class="studio-grid">
+      <!-- Left: Self-Heal Ticket Board + State Machine + Diff Review -->
+      <div class="panel tickets-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Self-Heal Tickets &amp; Diff Review</h2>
+            <span class="muted">Isolated <code>autofix/*</code> branches — main workspace stays untouched.</span>
+          </div>
+          <div class="filter-tabs" id="ticketFilters">
+            <button class="tab active" data-filter="all">All</button>
+            <button class="tab" data-filter="pending_review">Pending Review</button>
+            <button class="tab" data-filter="circuit_broken">Circuit Broken</button>
+            <button class="tab" data-filter="needs_decision">Needs Decision</button>
+            <button class="tab" data-filter="resolved">Resolved</button>
+          </div>
+        </div>
+
+        <div class="ticket-list" id="ticketList"></div>
+
+        <div class="ticket-inspector" id="ticketInspector">
+          <div class="empty-state">
+            Select a ticket above — or click <strong>Inject Bug &amp; Auto-Heal</strong> to watch a live isolated worktree patch and diff appear here.
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Circuit Breaker & Budget Monitor + Append-Only Audit Ledger -->
+      <div class="side-stack">
+        <article class="panel breaker-panel">
+          <div class="panel-head">
+            <div>
+              <h2>Circuit Breaker &amp; Budget</h2>
+              <span class="muted">Multi-layer loop protection</span>
+            </div>
+            <span class="badge badge-pass" id="breakerStatusBadge">CLOSED</span>
+          </div>
+
+          <div class="meter-block">
+            <div class="meter-row">
+              <span>Global Dispatch Budget</span>
+              <span class="mono" id="budgetText">0 / 6</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" id="budgetBar" style="width: 0%"></div></div>
+          </div>
+
+          <dl class="kv-grid">
+            <div><dt>Max Attempts / Fingerprint</dt><dd class="mono" id="cfgMaxAttempts">2</dd></div>
+            <div><dt>Cooldown Window</dt><dd class="mono" id="cfgCooldown">0s</dd></div>
+            <div><dt>Post-Fix Recurrence Guard</dt><dd class="mono" id="cfgRecurrence">enabled</dd></div>
+            <div><dt>Guardrail Blast Radius</dt><dd class="mono" id="cfgGuardrail">4 files / 120 lines</dd></div>
+          </dl>
+
+          <div class="breaker-actions">
+            <button class="btn btn-subtle btn-sm" id="btnResetGlobalBreaker">Reset Breaker &amp; Budget</button>
+          </div>
+        </article>
+
+        <article class="panel ledger-panel">
+          <div class="panel-head">
+            <div>
+              <h2>Append-Only Audit Ledger</h2>
+              <span class="muted">Immutable JSONL state transitions</span>
+            </div>
+            <span class="mono muted" id="ledgerCount">0 events</span>
+          </div>
+          <div class="ledger-feed" id="ledgerFeed"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
