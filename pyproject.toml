@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentic-self-heal-harness"
+version = "0.1.0"
+description = "Zero-dependency agentic engineering self-healing harness: verify, archive immutable evidence, triage deterministically, isolate fixes in git worktrees, and stop infinite loops with a ledger circuit breaker."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Agentic Self-Heal Harness Contributors" },
+]
+keywords = [
+  "ai-agents",
+  "self-healing",
+  "verification",
+  "git-worktree",
+  "circuit-breaker",
+  "engineering-automation",
+  "harness",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Quality Assurance",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.scripts]
+heal-harness = "self_heal_harness.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/example-org/agentic-self-heal-harness"
+Documentation = "https://github.com/example-org/agentic-self-heal-harness#readme"
+Repository = "https://github.com/example-org/agentic-self-heal-harness"
+Issues = "https://github.com/example-org/agentic-self-heal-harness/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+self_heal_harness = ["web/*"]
