@@ -4,6 +4,18 @@ All notable changes to **Agentic Self-Heal Harness** are documented in this file
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-27
+
+### Added
+- **OpenTelemetry GenAI Trace Export (`GET /api/runs/<id>/otel`)**: exports verification runs and per-check spans conforming to OpenTelemetry GenAI semantic conventions (`gen_ai.operation.name`, `invoke_agent`, `execute_tool`), with one-click JSON download from the Studio Run Evidence drawer.
+- **Run Regression Comparison API (`GET /api/runs/<id>/compare?base=<id>`)**: exposes deterministic baseline-to-target check regressions (`new_failures`, `recovered`, `still_failing`, `digest_changed`) over HTTP.
+- **Reflexion Prior-Attempt Critique (`orchestrator.py`)**: automatically injects redacted previous fix/re-verification failure diagnostics into retry prompts on attempt #2+ so agents avoid repeating failed hypotheses.
+- **Test-Skip Anti-Bypass Guardrail (`worktree.py`)**: blocks newly added `@unittest.skip`, `@pytest.mark.skip`, `xfail`, `.skip(`, and `#[ignore]` markers when `max_net_assertion_removals == 0`.
+- **Warm Editorial Studio Console (`web/`)**: redesigned dual theme (Alabaster Paper light + Ink Obsidian dark), serif hairline KPI strip, external `/theme-init.js` for strict `script-src 'self'` CSP, bottom-right severity toasts, accessible `<dialog>` confirmation and `X-Harness-Token` modals, live adapter health pills, rich Ticket Inspector (`triage_reason`, assertion deltas, collapsible FSM transition history & diff files, `Copy Patch`), `/` search shortcut, and zero-overflow responsive mobile layout.
+
+### Changed
+- Expanded test suite to **79 unit, worktree, orchestrator, sanitization, and HTTP API tests** across Linux, macOS, and Windows (Python 3.10–3.12).
+
 ## [0.1.1] - 2026-12-27
 
 ### Added
