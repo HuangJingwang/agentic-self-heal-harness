@@ -12,8 +12,8 @@ _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from self_heal_harness.demo_sandbox import materialize_demo_repo
-from self_heal_harness.models import GuardrailPolicy
+from self_heal_harness.demo_sandbox import DEMO_TEMPLATES_DIR, materialize_demo_repo
+from self_heal_harness.models import GuardrailPolicy, WorktreeBootstrapConfig
 from self_heal_harness.worktree import WorktreeIsolator
 
 
@@ -96,6 +96,105 @@ class WorktreeIsolatorTests(unittest.TestCase):
             self.assertFalse(diff.guardrail_passed)
             self.assertGreater(diff.asserts_removed, 0)
             self.assertTrue(any("assertion" in v.lower() for v in diff.violations))
+
+    def test_untracked_subdirectory_cannot_bypass_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            policy = GuardrailPolicy(max_files=2, max_changed_lines=100)
+            isolator = WorktreeIsolator(repo, root / "worktrees", guardrails=policy)
+            handle = isolator.create("TKT-UALL")
+
+            nested = handle.worktree_path / "new_pkg" / "deep"
+            nested.mkdir(parents=True, exist_ok=True)
+            (nested / "a.py").write_text("A = 1\n", encoding="utf-8")
+            (nested / "b.py").write_text("B = 2\n", encoding="utf-8")
+            (nested / "server.pem").write_text("CERT\n", encoding="utf-8")
+
+            diff = isolator.inspect_diff(handle.worktree_path)
+            self.assertFalse(diff.guardrail_passed)
+            self.assertEqual(diff.file_count, 3)
+            self.assertIn("new_pkg/deep/server.pem", diff.files)
+            joined = " | ".join(diff.violations)
+            self.assertIn("max_files", joined)
+            self.assertIn("new_pkg/deep/server.pem", joined)
+
+    def test_worktree_bootstrap_symlinks_excluded_from_diff_and_reuse_cleans_junk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            # Create gitignored .venv in main repo
+            venv_dir = repo / ".venv"
+            venv_dir.mkdir()
+            (venv_dir / "marker.txt").write_text("deps-ready\n", encoding="utf-8")
+            (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n.self-heal/\n.venv/\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", ".gitignore"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "ignore venv"], check=True, capture_output=True)
+
+            setup_marker = "bootstrap_ok.tmp"
+            bootstrap = WorktreeBootstrapConfig(
+                symlink_paths=(".venv",),
+                setup_commands=(
+                    (
+                        "{python}",
+                        "-c",
+                        f"import pathlib; assert pathlib.Path('.venv/marker.txt').exists(); pathlib.Path('{setup_marker}').write_text('ok')",
+                    ),
+                ),
+            )
+            isolator = WorktreeIsolator(repo, root / "worktrees", bootstrap=bootstrap)
+            h1 = isolator.create("TKT-BOOT")
+            self.assertTrue((h1.worktree_path / ".venv" / "marker.txt").is_file())
+            self.assertTrue((h1.worktree_path / setup_marker).is_file())
+            (h1.worktree_path / setup_marker).unlink()
+
+            # Diff must completely ignore the bootstrapped .venv symlink
+            diff_clean = isolator.inspect_diff(h1.worktree_path)
+            self.assertEqual(diff_clean.file_count, 0)
+
+            # Leave dirty edits & untracked junk in worktree, then reuse -> must clean junk & keep base_sha
+            (h1.worktree_path / "stale_junk.txt").write_text("junk\n", encoding="utf-8")
+            calc = h1.worktree_path / "billing_service" / "calculator.py"
+            calc.write_text(calc.read_text(encoding="utf-8") + "\n# dirty\n", encoding="utf-8")
+
+            h2 = isolator.create("TKT-BOOT", base_sha=h1.base_sha)
+            self.assertTrue(h2.reused)
+            self.assertEqual(h2.base_sha, h1.base_sha)
+            self.assertFalse((h2.worktree_path / "stale_junk.txt").exists())
+            self.assertTrue((h2.worktree_path / ".venv" / "marker.txt").is_file())
+            self.assertEqual(isolator.inspect_diff(h2.worktree_path).file_count, 0)
+
+    def test_dirty_repo_detection_ignores_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            isolator = WorktreeIsolator(repo, repo / ".self-heal" / "worktrees")
+            (repo / ".self-heal" / "ledger").mkdir(parents=True, exist_ok=True)
+            (repo / ".self-heal" / "ledger" / "index.json").write_text("{}\n", encoding="utf-8")
+            self.assertFalse(isolator.is_repo_dirty(ignore_paths=(repo / ".self-heal",)))
+
+            (repo / "uncommitted.py").write_text("x = 1\n", encoding="utf-8")
+            self.assertTrue(isolator.is_repo_dirty(ignore_paths=(repo / ".self-heal",)))
+
+    def test_demo_templates_match_examples_byte_for_byte(self) -> None:
+        examples_dir = Path(__file__).resolve().parents[1] / "examples" / "demo_service"
+        template_files = sorted(
+            p.relative_to(DEMO_TEMPLATES_DIR)
+            for p in DEMO_TEMPLATES_DIR.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        )
+        example_files = sorted(
+            p.relative_to(examples_dir)
+            for p in examples_dir.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        )
+        self.assertEqual(template_files, example_files)
+        for rel in template_files:
+            self.assertEqual(
+                (DEMO_TEMPLATES_DIR / rel).read_bytes(),
+                (examples_dir / rel).read_bytes(),
+                msg=f"Drift detected in demo template: {rel}",
+            )
 
 
 if __name__ == "__main__":

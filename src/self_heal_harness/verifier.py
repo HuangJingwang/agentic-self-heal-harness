@@ -119,8 +119,25 @@ class ShellCheck:
             if cmd[0] in ("{python}", "PYTHON"):
                 cmd[0] = sys.executable
 
+        ws_resolved = workspace.resolve()
         rel_cwd = str(params.get("cwd") or "").strip()
-        run_cwd = (workspace / rel_cwd).resolve() if rel_cwd else workspace.resolve()
+        if rel_cwd:
+            run_cwd = (ws_resolved / rel_cwd).resolve()
+            try:
+                run_cwd.relative_to(ws_resolved)
+            except ValueError:
+                return CheckResult(
+                    check_id=spec.id,
+                    kind=self.kind,
+                    name=spec.name,
+                    status=CheckStatus.ERROR,
+                    duration_ms=0.0,
+                    summary=f"ShellCheck cwd escapes workspace boundary: {rel_cwd!r}",
+                    details={"cwd": rel_cwd, "error": "cwd_escape"},
+                    timestamp=_utc_now(),
+                )
+        else:
+            run_cwd = ws_resolved
         expect_code = int(params.get("expect_exit_code", 0))
         expect_stdout = params.get("expect_stdout_contains")
         forbid_stderr_re = params.get("forbid_stderr_regex")
@@ -138,6 +155,7 @@ class ShellCheck:
                 cwd=str(run_cwd),
                 env=env,
                 shell=use_shell,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=spec.timeout_seconds,
@@ -268,7 +286,31 @@ class HttpCheck:
                 body_bytes = str(body).encode("utf-8")
 
         raw_expected = params.get("expected_status", 200)
-        expected_statuses = [int(raw_expected)] if isinstance(raw_expected, int) else [int(s) for s in raw_expected]
+        try:
+            if isinstance(raw_expected, bool):
+                raise ValueError("expected_status must be an integer or list of integers, not bool")
+            if isinstance(raw_expected, int):
+                expected_statuses = [raw_expected]
+            elif isinstance(raw_expected, str):
+                parts = [p.strip() for p in raw_expected.split(",") if p.strip()]
+                if not parts:
+                    raise ValueError("expected_status string is empty")
+                expected_statuses = [int(p) for p in parts]
+            else:
+                expected_statuses = [int(s) for s in raw_expected]
+                if not expected_statuses:
+                    raise ValueError("expected_status list is empty")
+        except (TypeError, ValueError) as exc:
+            return CheckResult(
+                check_id=spec.id,
+                kind=self.kind,
+                name=spec.name,
+                status=CheckStatus.ERROR,
+                duration_ms=0.0,
+                summary=f"Invalid HttpCheck expected_status: {exc}",
+                details={"expected_status": raw_expected, "error": str(exc)},
+                timestamp=_utc_now(),
+            )
         max_latency_ms = params.get("max_latency_ms")
         json_assertions = params.get("json_assertions") or {}
         required_keys = params.get("required_json_keys") or []

@@ -21,14 +21,16 @@ from self_heal_harness.demo_sandbox import (
     run_two_scenario_e2e_demo,
 )
 from self_heal_harness.models import (
+    CheckResult,
     CheckSpec,
+    CheckStatus,
     CircuitBreakerConfig,
     DispatchResult,
     GuardrailPolicy,
     HarnessConfig,
     TicketStatus,
 )
-from self_heal_harness.orchestrator import HarnessOrchestrator
+from self_heal_harness.orchestrator import DirtyWorkspaceError, HarnessOrchestrator
 
 
 class _GuardrailViolatingAdapter:
@@ -192,6 +194,162 @@ class OrchestratorE2ETests(unittest.TestCase):
         self.assertEqual(result["scenario_2"]["attempt_2_status"], "circuit_broken")
         self.assertTrue(result["scenario_2"]["post_trip_attempts_unchanged"])
         self.assertTrue(result["scenario_2"]["main_branch_untouched"])
+
+    def test_dirty_main_workspace_blocked_by_default_and_warns_when_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            state = root / "state"
+            (repo / "dirty_uncommitted.txt").write_text("wip\n", encoding="utf-8")
+
+            orch = HarnessOrchestrator(
+                config=build_demo_config(state_dir=str(state)),
+                repo_root=repo,
+                state_dir=state,
+                adapter=RuleBasedDemoAdapter(),
+            )
+            with self.assertRaises(DirtyWorkspaceError):
+                orch.run_heal_cycle()
+
+            report = orch.run_heal_cycle(allow_dirty=True)
+            self.assertEqual(report.bundle.status, "passed")
+            self.assertTrue(len(report.warnings) == 1)
+            self.assertIn("dirty_uncommitted.txt", report.warnings[0])
+
+    def test_zero_diff_reverify_pass_is_refused(self) -> None:
+        class _NoOpAdapter:
+            name = "noop"
+
+            def is_available(self) -> bool:
+                return True
+
+            def dispatch(self, context: AdapterContext) -> DispatchResult:
+                return DispatchResult(adapter_name=self.name, ok=True, summary="Did nothing")
+
+        class _FlakyOnceVerifier:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def run_all(self, specs, workspace):
+                self.calls += 1
+                spec = list(specs)[0]
+                if self.calls == 1:
+                    return (
+                        CheckResult(
+                            check_id=spec.id,
+                            kind=spec.kind,
+                            name=spec.name,
+                            status=CheckStatus.FAIL,
+                            duration_ms=5.0,
+                            summary="AssertionError: transient mismatch",
+                        ),
+                    )
+                return (
+                    CheckResult(
+                        check_id=spec.id,
+                        kind=spec.kind,
+                        name=spec.name,
+                        status=CheckStatus.PASS,
+                        duration_ms=5.0,
+                        summary="Passed without edits",
+                    ),
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            state = root / "state"
+            cfg = build_demo_config(state_dir=str(state), max_attempts_per_fingerprint=3)
+            orch = HarnessOrchestrator(
+                config=cfg,
+                repo_root=repo,
+                state_dir=state,
+                verifier=_FlakyOnceVerifier(),  # type: ignore[arg-type]
+                adapter=_NoOpAdapter(),
+            )
+            rep = orch.run_heal_cycle()
+            oc = rep.outcomes[0]
+            self.assertEqual(oc.action_taken, "dispatch_failed")
+            self.assertEqual(oc.ticket.status, TicketStatus.QUEUED)
+            self.assertIn("0 changed files", oc.ticket.last_error)
+
+    def test_regression_reverify_catches_broken_other_required_check(self) -> None:
+        class _RegressingAdapter:
+            name = "regressing"
+
+            def is_available(self) -> bool:
+                return True
+
+            def dispatch(self, context: AdapterContext) -> DispatchResult:
+                # Fix discount sign (so unit-tests PASS) BUT drop required `plan_id` (breaks quote-contract)!
+                calc = context.worktree_path / "billing_service" / "calculator.py"
+                calc.write_text(
+                    calc.read_text(encoding="utf-8").replace(
+                        "discounted = subtotal * (1.0 + discount_rate)  # BUG: wrong sign",
+                        "discounted = subtotal * (1.0 - discount_rate)",
+                    ),
+                    encoding="utf-8",
+                )
+                app = context.worktree_path / "billing_service" / "app.py"
+                app.write_text(
+                    app.read_text(encoding="utf-8").replace('        "plan_id": quote.plan_id,\n', ""),
+                    encoding="utf-8",
+                )
+                return DispatchResult(adapter_name=self.name, ok=True, summary="Fixed discount, broke contract")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            state = root / "state"
+            inject_fixable_bug(repo)
+            orch = HarnessOrchestrator(
+                config=build_demo_config(state_dir=str(state), max_attempts_per_fingerprint=3),
+                repo_root=repo,
+                state_dir=state,
+                adapter=_RegressingAdapter(),
+            )
+            rep = orch.run_heal_cycle()
+            oc = rep.outcomes[0]
+            self.assertEqual(oc.action_taken, "dispatch_failed")
+            self.assertEqual(oc.ticket.status, TicketStatus.QUEUED)
+            self.assertEqual(len(oc.reverify_results), 2)
+            self.assertFalse(all(r.passed for r in oc.reverify_results))
+
+    def test_stage5_exception_rolls_back_ticket_and_redacts_secrets_and_injects_worktree_prompt(self) -> None:
+        secret = "sk-" + "999988887777666655554444"
+        seen_prompts = []
+
+        class _CrashingAdapter:
+            name = "crashing"
+
+            def is_available(self) -> bool:
+                return True
+
+            def dispatch(self, context: AdapterContext) -> DispatchResult:
+                seen_prompts.append((context.prompt, str(context.worktree_path.resolve())))
+                raise RuntimeError(f"upstream error with {secret}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            state = root / "state"
+            inject_fixable_bug(repo)
+            orch = HarnessOrchestrator(
+                config=build_demo_config(state_dir=str(state), max_attempts_per_fingerprint=3),
+                repo_root=repo,
+                state_dir=state,
+                adapter=_CrashingAdapter(),
+            )
+            rep = orch.run_heal_cycle()
+            oc = rep.outcomes[0]
+            self.assertEqual(oc.action_taken, "dispatch_failed")
+            # Must NEVER remain stuck in RUNNING!
+            self.assertEqual(oc.ticket.status, TicketStatus.QUEUED)
+            self.assertNotIn(secret, oc.ticket.last_error)
+            self.assertIn("[REDACTED:API_KEY]", oc.ticket.last_error)
+            self.assertEqual(len(seen_prompts), 1)
+            prompt_text, wt_str = seen_prompts[0]
+            self.assertIn(f"Working Directory (Isolated Worktree): {wt_str}", prompt_text)
 
 
 if __name__ == "__main__":

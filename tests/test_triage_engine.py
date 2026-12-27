@@ -127,6 +127,49 @@ class TriageEngineTests(unittest.TestCase):
         self.assertIn("src/worker.ts", files)
         self.assertNotIn("38", normalize_failure_text("Error on line 38 at 2026-01-01T12:00:00Z"))
 
+    def test_assertion_error_mentioning_timeout_is_classified_as_code_bug(self) -> None:
+        engine = TriageEngine()
+        res = CheckResult(
+            check_id="unit-tests",
+            kind="shell",
+            name="Timeout Config Test",
+            status=CheckStatus.FAIL,
+            duration_ms=15.0,
+            exit_code=1,
+            summary="FAIL: test_timeout_validation",
+            stderr="Traceback (most recent call last):\n  File 'tests/test_cfg.py', line 12\nAssertionError: timeout 5 != 10",
+        )
+        decision = engine.triage(res)
+        self.assertEqual(decision.category, FailureCategory.CODE_BUG)
+        self.assertTrue(decision.should_auto_heal)
+
+    def test_windows_paths_normalize_to_same_fingerprint_as_posix(self) -> None:
+        engine = TriageEngine()
+        posix_path = "/Users/" + "alice" + "/repo/billing_service/calculator.py"
+        win_path = "C:\\Users\\" + "bob" + "\\repo\\billing_service\\calculator.py"
+        posix_res = CheckResult(
+            check_id="unit-tests",
+            kind="shell",
+            name="Unit",
+            status=CheckStatus.FAIL,
+            duration_ms=10.0,
+            stderr=f'File "{posix_path}", line 42\nAssertionError: 1 != 2',
+        )
+        win_res = CheckResult(
+            check_id="unit-tests",
+            kind="shell",
+            name="Unit",
+            status=CheckStatus.FAIL,
+            duration_ms=10.0,
+            stderr=f'File "{win_path}", line 42\nAssertionError: 1 != 2',
+        )
+        self.assertEqual(
+            engine.triage(posix_res).fingerprint.digest,
+            engine.triage(win_res).fingerprint.digest,
+        )
+        files = extract_affected_files(win_res.stderr)
+        self.assertTrue(any(f.endswith("billing_service/calculator.py") for f in files))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,9 @@ _VOLATILE_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"), "<TS>"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<UUID>"),
     (re.compile(r"\b0x[0-9a-fA-F]{4,}\b"), "<HEX>"),
+    (re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"':]+\\AppData\\Local\\Temp\\[^\s\"':]+", re.IGNORECASE), "<TMP>"),
+    (re.compile(r"[A-Za-z]:\\Windows\\Temp\\[^\s\"':]+", re.IGNORECASE), "<TMP>"),
+    (re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"':]+\\"), "<HOME>/"),
     (re.compile(r"/var/folders/[^\s\"':]+"), "<TMP>"),
     (re.compile(r"/tmp/[^\s\"':]+"), "<TMP>"),
     (re.compile(r"/private/tmp/[^\s\"':]+"), "<TMP>"),
@@ -32,7 +35,7 @@ _VOLATILE_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
 )
 
 _FILE_PATH_RE = re.compile(
-    r"""(?:File\s+["']|at\s+|\b)([A-Za-z0-9_./-]+\.(?:py|ts|tsx|js|jsx|java|rs|go|yaml|yml|json))"""
+    r"""(?:File\s+["']|at\s+|\b)([A-Za-z0-9_./\\-]+\.(?:py|ts|tsx|js|jsx|java|rs|go|yaml|yml|json))"""
 )
 
 _DESIGN_HINTS = (
@@ -88,7 +91,7 @@ _CONFIG_HINTS = (
     "not found:",
 )
 
-_CODE_BUG_HINTS = (
+_STRONG_CODE_BUG_HINTS = (
     "assertionerror",
     "traceback (most recent call last)",
     "typeerror",
@@ -98,6 +101,12 @@ _CODE_BUG_HINTS = (
     "attributeerror",
     "nameerror",
     "keyerror",
+    "syntaxerror",
+    "importerror",
+    "modulenotfounderror",
+)
+
+_WEAK_CODE_BUG_HINTS = (
     "fail:",
     "failed",
     "expected ",
@@ -119,6 +128,8 @@ def normalize_failure_text(raw: str) -> str:
         return ""
     for pattern, replacement in _VOLATILE_PATTERNS:
         text = pattern.sub(replacement, text)
+    # Normalize Windows path separators to POSIX so fingerprints match across OSes.
+    text = text.replace("\\", "/")
     # Focus on the most informative lines (assertions, errors, FAIL headers)
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
     signal_lines = [
@@ -149,8 +160,10 @@ def normalize_failure_text(raw: str) -> str:
 def extract_affected_files(text: str) -> Tuple[str, ...]:
     found: List[str] = []
     for match in _FILE_PATH_RE.finditer(text or ""):
-        candidate = match.group(1).strip()
-        if candidate.startswith(("/usr/", "/Library/", "/System/")):
+        candidate = match.group(1).strip().replace("\\", "/")
+        if re.match(r"^[A-Za-z]:/", candidate):
+            candidate = candidate[2:]
+        if candidate.startswith(("/usr/", "/Library/", "/System/", "/Windows/", "/Program Files/")):
             continue
         if "site-packages" in candidate or "unittest/" in candidate:
             continue
@@ -194,6 +207,24 @@ class TriageEngine:
                 "Response or artifact drifted from declared JSON/contract expectations.",
             )
 
+        # Explicit command timeout exit code (124) or HTTP/network transport errors precede code hints.
+        if result.exit_code == 124 or "command timed out after" in blob:
+            return (
+                FailureCategory.FLAKY_ENV,
+                0.85,
+                "Execution timed out while running verification check.",
+            )
+
+        # Deterministic assertions and Python tracebacks take precedence over generic words like 'timeout'
+        # (e.g., `test_timeout_validation` failing with AssertionError is a code bug, not flaky_env).
+        if any(h in blob for h in _STRONG_CODE_BUG_HINTS):
+            if not any(h in blob for h in ("connection refused", "econnrefused", "econnreset", "temporary failure in name resolution")):
+                return (
+                    FailureCategory.CODE_BUG,
+                    0.88,
+                    "Deterministic assertion or runtime exception indicates an application logic bug.",
+                )
+
         if any(h in blob for h in _FLAKY_ENV_HINTS):
             return (
                 FailureCategory.FLAKY_ENV,
@@ -201,11 +232,11 @@ class TriageEngine:
                 "Transient network, timeout, or environment availability symptom detected.",
             )
 
-        if any(h in blob for h in _CODE_BUG_HINTS):
+        if any(h in blob for h in _WEAK_CODE_BUG_HINTS):
             return (
                 FailureCategory.CODE_BUG,
-                0.88,
-                "Deterministic assertion or runtime exception indicates an application logic bug.",
+                0.82,
+                "Deterministic test assertion or failure output indicates an application logic bug.",
             )
 
         if any(h in blob for h in _CONFIG_HINTS):

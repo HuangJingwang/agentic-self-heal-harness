@@ -290,6 +290,46 @@ class VerifierCheckersTests(unittest.TestCase):
             )
             self.assertEqual(checker.run(cmd_spec, ws).status, CheckStatus.PASS)
 
+    def test_shell_check_blocks_cwd_escaping_workspace(self) -> None:
+        checker = ShellCheck()
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            spec_rel = CheckSpec(
+                id="escape-rel",
+                kind="shell",
+                name="Escape Relative",
+                params={"command": [sys.executable, "-c", "print('ok')"], "cwd": ".."},
+            )
+            res = checker.run(spec_rel, ws)
+            self.assertEqual(res.status, CheckStatus.ERROR)
+            self.assertIn("escapes workspace", res.summary)
+
+    def test_http_check_expected_status_string_and_csv(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _SampleHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            checker = HttpCheck()
+            spec_str = CheckSpec(
+                id="http-str-status",
+                kind="http",
+                name="String Status",
+                params={"url": f"http://127.0.0.1:{port}/health", "expected_status": "200"},
+            )
+            self.assertEqual(checker.run(spec_str, Path(".")).status, CheckStatus.PASS)
+
+            spec_csv = CheckSpec(
+                id="http-csv-status",
+                kind="http",
+                name="CSV Status",
+                params={"url": f"http://127.0.0.1:{port}/health", "expected_status": "200, 201"},
+            )
+            self.assertEqual(checker.run(spec_csv, Path(".")).status, CheckStatus.PASS)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
