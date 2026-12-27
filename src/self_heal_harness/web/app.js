@@ -581,7 +581,7 @@
       const oc = (res.report.outcomes || [])[0];
       showToast(oc ? `Auto-healed ${oc.ticket.ticket_id} on ${oc.ticket.branch_name} -> ${oc.ticket.status}` : res.report.summary);
       await refreshAll();
-      if (oc) await selectTicket(oc.ticket_id);
+      if (oc && oc.ticket && oc.ticket.ticket_id) await selectTicket(oc.ticket.ticket_id);
     }));
 
     el("btnInjectStubborn").addEventListener("click", () => runBusy("btnInjectStubborn", async () => {
@@ -589,7 +589,7 @@
       const oc = ((res.latest_report || {}).outcomes || [])[0];
       showToast(oc ? `Circuit Breaker tripped on ${oc.ticket.ticket_id} (${oc.ticket.status}) after ${res.cycles_executed} cycles` : "Stubborn scenario completed.");
       await refreshAll();
-      if (oc) await selectTicket(oc.ticket_id);
+      if (oc && oc.ticket && oc.ticket.ticket_id) await selectTicket(oc.ticket.ticket_id);
     }));
 
     el("btnResetDemo").addEventListener("click", () => {
