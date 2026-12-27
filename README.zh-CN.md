@@ -19,9 +19,9 @@
 1. **可插拔验证引擎（`verifier.py`）**：内置 `ShellCheck`（单测/构建命令）、`HttpCheck`（状态码/延迟/JSON 断言）、`ContractCheck` / `JsonSchemaCheck`（契约漂移检测）和 `LogPatternCheck`（日志错误模式阈值）。
 2. **不可变证据仓库（`evidence.py`）**：每次运行落盘 `evidence/<run_id>/`（含 `manifest.json`、`checks.json`、经 `SecretRedactor` 自动脱敏的 `artifacts/`、`summary.md`），支持历史查询与基线回归对比。
 3. **确定性归因与指纹引擎（`triage.py`）**：剥离时间戳、UUID、随机临时路径与行号抖动，生成跨运行稳定的 `FailureFingerprint`，归类为 `code_bug` / `contract_drift` / `flaky_env` / `config_error` / `design_escalation`，并结合历史复发频率决定自动派发或升级人工决策。
-4. **真实 Git Worktree 隔离管理（`worktree.py`）**：为每张工单创建独立 `autofix/<ticket_id>` 分支与独立 `git worktree` 目录，强制检查爆炸半径护栏（最大文件数、最大改动行数、敏感路径黑名单、禁止净删测试断言），**绝不污染主工作区与 `main` 分支**。
-5. **追加式审计账本与多层熔断器（`ledger.py`）**：严格状态机校验（`queued → running → verifying → pending_review | resolved | needs_decision | circuit_broken`），内置单指纹最大尝试次数、冷却窗口、全局预算上限与修复后复发升级策略。
-6. **零依赖 Studio Web 控制台（`server.py` + `web/`）**：暗/亮双主题、顶部 KPI Strip、30 次运行健康时间轴、证据包明细检查器、工单看板与内联语法高亮 `git diff` 审阅、熔断器监控卡片，以及**一键注入故障体验完整自愈与熔断闭环**的实时演示按钮。
+4. **真实 Git Worktree 隔离管理（`worktree.py`）**：为每张工单创建独立 `autofix/<ticket_id>` 分支与独立 `git worktree` 目录（支持 `worktree_bootstrap` 自动软链 `.venv`/`node_modules` 与初始化命令），通过 `git -c core.quotepath=false status --porcelain -uall` 彻底封堵未跟踪子目录绕过，要求复验必须存在真实代码改动并回归全量必需检查，**绝不污染主工作区与 `main` 分支**。
+5. **跨进程追加式审计账本与多层熔断器（`ledger.py` + `io_utils.py`）**：基于 `fcntl.flock` / `msvcrt.locking` 跨进程文件锁与 `fsync` 原子写实现严格状态机与原子占槽（`queued → running → verifying → pending_review | resolved | needs_decision | circuit_broken`），内置单指纹最大尝试次数、冷却窗口、全局预算上限与基于单调事件序号的修复后复发熔断。
+6. **零依赖安全加固 Studio Web 控制台（`server.py` + `web/`）**：符合 WCAG AA（≥ 4.5:1）对比度的暗/亮双主题、顶部 KPI Strip、可横向滚动 30 次健康时间轴、证据包检查器、带文件头/行号/截断提示与一键复制 `git checkout` 的 Diff 审阅器（含 `Approve` / `Reject` + Note）、非 Demo 模式自动切换 `Run Heal Cycle` 并以 `403` 禁用 Demo 接口、全站 POST 三层抗 CSRF/DNS-Rebinding 防护与读写锁分离。
 
 ---
 
@@ -75,7 +75,11 @@ heal-harness heal --config harness.yaml --adapter antigravity
 heal-harness ledger
 heal-harness tickets
 heal-harness review <ticket_id> --show-diff --approve
+heal-harness breaker reset --fingerprint <fp> --note "已修复根因"
+heal-harness worktree cleanup
 ```
+
+`heal-harness heal` 返回精准退出码：`0`（全部通过或已产出待审补丁）、`2`（触发熔断或需人工决策）、`1`（未收敛或运行异常）。配置解析优先使用可选 `PyYAML`，未安装时自动回退至严格内置 YAML 子集解析器（遇不支持语法抛出精确行号错误，绝不静默截断）。
 
 ---
 
@@ -83,11 +87,11 @@ heal-harness review <ticket_id> --show-diff --approve
 
 | 适配器 | 通信方式 | 环境变量 / 配置要求 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| `AntigravityAdapter` | HTTP+JSON (`ConversationService`) | `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` | 对接 Antigravity 编排会话 |
-| `CodexCLIAdapter` | 子进程（`codex exec --full-auto`） | PATH 中存在 `codex` | 无头 Codex CLI 自动修复 |
-| `ClaudeCodeAdapter` | 子进程（`claude -p`） | PATH 中存在 `claude` | 无头 Claude Code CLI 自动修复 |
-| `ShellAgentAdapter` | 自定义命令模板 | `command_template`（支持 `{worktree}`、`{prompt_file}`） | 适配任意本地或云端编码 Agent |
-| `RuleBasedDemoAdapter` | 进程内确定性规则 | 无（完全离线） | 可复现 E2E Demo 与 CI 自动化测试 |
+| `AntigravityAdapter` | HTTP+JSON（注入 `worktreePath` + 指数退避轮询至终态） | `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` | 对接 Antigravity 编排会话 |
+| `CodexCLIAdapter` | 托管子进程（`codex exec --sandbox workspace-write -c approval_policy=never -` + stdin 传 prompt） | PATH 中存在 `codex` | 无头 Codex CLI 自动修复 |
+| `ClaudeCodeAdapter` | 托管子进程（`claude -p --permission-mode acceptEdits --max-turns 15` + stdin 传 prompt） | PATH 中存在 `claude` | 无头 Claude Code CLI 自动修复 |
+| `ShellAgentAdapter` | 托管子进程命令模板（白名单占位符替换 `{worktree}`、`{prompt_file}`） | `command_template` 参数列表 | 适配任意本地或云端编码 Agent |
+| `RuleBasedDemoAdapter` | 进程内确定性规则（支持 `FixRule` 与 YAML dict 列表） | 无（完全离线） | 可复现 E2E Demo 与 CI 自动化测试 |
 
 ---
 

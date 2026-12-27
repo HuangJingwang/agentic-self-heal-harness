@@ -4,6 +4,29 @@ All notable changes to **Agentic Self-Heal Harness** are documented in this file
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-27
+
+### Added
+- **Managed Subprocess Runner (`adapters/subprocess_runner.py`)**: unified process execution merging `os.environ` + `context.extra_env` + `GIT_TERMINAL_PROMPT=0`, non-TTY `stdin=DEVNULL` or piped `input`, POSIX process-group timeout cleanup (`start_new_session` + `os.killpg`), partial output capture on timeout, and automatic `SecretRedactor` scrubbing.
+- **Cross-Process I/O Utilities (`io_utils.py`)**: OS-level cross-process file lock (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows) and `fsync`-backed atomic writes shared by `HealLedger` and `EvidenceStore`.
+- **Worktree Dependency Bootstrap (`WorktreeBootstrapConfig`)**: optional `symlink_paths` (e.g. `.venv`, `node_modules`, excluded automatically from diffs and commits) and `setup_commands` on provisioned worktrees.
+- **CLI Operator Subcommands**: `heal-harness breaker reset` and `heal-harness worktree cleanup`, plus `--allow-dirty` on `heal` and `--api-token` on `serve`.
+- **Single-Source Packaged Demo Templates (`demo_templates/`)**: canonical billing service template packaged directly in wheels and verified byte-for-byte against `examples/demo_service/`.
+- **Multi-OS CI Matrix**: GitHub Actions verification across `ubuntu-latest`, `macos-latest`, and `windows-latest` on Python 3.10–3.12, plus isolated offline wheel installation smoke testing.
+
+### Fixed
+- **`AntigravityAdapter`**: injects explicit `Working Directory (Isolated Worktree)` into prompts, transmits `worktreePath` metadata on `CreateConversation`, and polls `GetConversation` with exponential backoff until terminal state (`RUN_STATE_IDLE` / `COMPLETED` / `FAILED` / `CANCELLED`) or timeout (`exit_code=124`).
+- **`ClaudeCodeAdapter` & Factory**: fixed `create_adapter("claude")` clearing default `("--permission-mode", "acceptEdits")` when `extra_args` was omitted; added `allowed_tools`, `max_turns`, `output_format`, and stdin prompt passing.
+- **`CodexCLIAdapter`**: replaced deprecated `--full-auto` with configurable `sandbox_mode="workspace-write"` and `approval_policy="never"`, passing prompts via stdin (`codex exec ... -`).
+- **`ShellAgentAdapter` & `RuleBasedDemoAdapter`**: replaced `str.format` with whitelist placeholder regex (preventing crashes on `{print $1}` / inline JSON), validated `command_template` types, supported dict lists for `FixRule`, and passed `HarnessConfig` into `list_adapter_statuses()`.
+- **Strict YAML Config Loader (`config.py`)**: prefers optional `PyYAML` when installed and otherwise enforces strict built-in parsing with `---`/`...`, same-indent sequences, escaped quotes, plain list strings containing `: `, and line-numbered `ConfigParseError` on unsupported syntax (`|`/`>`, tabs, multiline flow collections, or unconsumed trailing lines).
+- **Worktree & Orchestrator Closure (`worktree.py`, `orchestrator.py`)**: enabled `git -c core.quotepath=false status --porcelain -uall` to block untracked-subdirectory guardrail bypasses, cleaned dirty reused worktrees while preserving initial `base_sha`, added dirty main-workspace guard (`allow_dirty`), required `diff_stats.file_count > 0` for `reverify_ok`, ran full required-check regression verification, wrapped Stages 5–6 in rollback `try/except` so tickets never stick in `running`, and redacted `DispatchResult` outputs.
+- **Ledger & Layer 1 Circuit Breaker (`ledger.py`)**: serialized concurrent processes with `CrossProcessFileLock` and atomic `try_acquire_dispatch()`, counted both `ticket_created` and `failure_observed` with monotonic event sequence watermarks so post-`RESOLVED` recurrence always trips `post_fix_recurrence`, routed `reset_circuit_breaker()` through `transition_ticket()` (including `needs_decision`), and eliminated redundant disk reads in `stats_summary()`.
+- **Studio Server Security & Concurrency (`server.py`)**: gated `/api/demo/*` with `403 demo_endpoints_disabled` outside `--demo-mode`, enforced 3-layer POST defense (`Host` allowlist, `Origin`/`Sec-Fetch-Site` check, `Content-Type: application/json` + `X-Harness-Client` / token), decoupled read endpoints from execution lock (`409 Conflict` on concurrent runs), added 400/413 checks, security headers, conditional `charset=utf-8`, and redacted 500 errors.
+- **Cross-Platform, Triage, Verifier & Audit**: inherited `os.environ` in `demo_sandbox.py` for Windows compatibility, refined `triage.py` precedence (`AssertionError`/`Traceback` over generic `"timeout"`) + Windows path normalization, relaxed overly broad `password` path blocking in `GuardrailPolicy`, prevented `ShellCheck.cwd` workspace escape, fixed `HttpCheck` string `expected_status` splitting, and scoped sanitization audit exemptions to `# sanitize-allow:<rule_name>` with `AIza`/`xox*`/`pypi-`/`npm_`/DB-URL rules.
+- **Studio Web Console (`web/`)**: hid demo controls and showed `Run Heal Cycle` in non-demo mode, achieved WCAG AA >= 4.5:1 tokenized dark/light palettes, fixed FSM completed-stage highlighting, added file headers / line numbers / `min-width: max-content` / truncation banner / copy `git checkout` to diff review, added `Reject` + reviewer note + destructive confirmations, switched ticket rows to accessible `<button>` with `:focus-visible`, repositioned toast below topbar, and added `<720px` mobile breakpoint with scrollable timeline.
+- **CLI Exit Codes & Docs**: aligned `heal-harness heal` exit codes (`0`/`1`/`2`), added `.self-heal-studio-demo/` to `.gitignore`, and fixed broken anchor link in `README.md`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

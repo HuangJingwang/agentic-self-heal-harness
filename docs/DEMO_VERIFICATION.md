@@ -5,19 +5,19 @@ temporary Git repository seeded from `examples/demo_service/`.
 
 ## Baseline Verification
 
-- **Run ID**: `run-20261226-165301-ff8067`
+- **Run ID**: `run-20261227-070504-ed2b87`
 - **Status**: `PASSED` (2/2 checks passed)
 
 ## Scenario 1: Auto-Fixable Code Bug (Isolated Worktree -> Re-Verify Green -> Pending Review)
 
 | Field | Observed Value |
 | :--- | :--- |
-| Evidence Run | `run-20261226-165301-b894dd` (`failed`) |
+| Evidence Run | `run-20261227-070504-4e1c77` (`failed`) |
 | Triage Category | `code_bug` |
-| Failure Fingerprint | `67af2445aa27ed10` |
-| Ticket ID & Final Status | `TKT-20261226-165301-bf5a15` -> **`pending_review`** |
-| Isolated Branch & Commit | `autofix/tkt-20261226-165301-bf5a15` @ `100b2c5e25` |
-| Worktree Re-Verification | `True` — Re-verification passed (1/1) on branch autofix/tkt-20261226-165301-bf5a15; +1/-1 lines. |
+| Failure Fingerprint | `b66ece0607388cb9` |
+| Ticket ID & Final Status | `TKT-20261227-070504-d92120` -> **`pending_review`** |
+| Isolated Branch & Commit | `autofix/tkt-20261227-070504-d92120` @ `7446221580` |
+| Worktree Re-Verification | `True` — Re-verification passed (2/2) on branch autofix/tkt-20261227-070504-d92120; +1/-1 lines. |
 | Blast-Radius Guardrails | Passed=`True` (1 file, +1/-1 lines) |
 | Main Branch Untouched | `True` (HEAD unchanged, working tree clean) |
 
@@ -47,7 +47,7 @@ index 4483361..0c40a8e 100644
 | Cycle 2 (Attempt 2/2) | **`circuit_broken`** | **`circuit_broken`** | 2 |
 | Cycle 3 (Post-Trip Guard) | **`circuit_broken`** | **`circuit_broken`** | 2 (0 extra dispatches) |
 
-- **Fingerprint**: `8789b74f5b060505`
+- **Fingerprint**: `820aebb2ed2dfa9b`
 - **Breaker State**: `open=True`, `trip_layer=fingerprint_attempts`
 - **Zero Token Burn After Trip**: `True`
 - **Main Branch Untouched**: `True`
@@ -56,7 +56,7 @@ index 4483361..0c40a8e 100644
 
 ```text
 Human Decision Required [fingerprint_attempts] | Ticket: [unit-tests] Billing & Rate-Limiter Unit Suite
-- Trigger: Fingerprint 8789b74f5b060505 reached maximum self-heal attempts (2/2); refusing further agent dispatches.
+- Trigger: Fingerprint 820aebb2ed2dfa9b reached maximum self-heal attempts (2/2); refusing further agent dispatches.
 - Recorded attempts: 2
 - Recommended next step: Inspect archived evidence and worktree diffs, resolve the underlying design/configuration conflict, then either approve/resolve or reset the circuit breaker.
 ```

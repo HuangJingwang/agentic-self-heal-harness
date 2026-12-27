@@ -3,15 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12"]
 
     steps:
@@ -39,3 +41,58 @@ jobs:
 
       - name: Execute real 2-scenario Git Worktree E2E Demo
         run: python examples/run_e2e_demo.py
+
+      - name: Build wheel and run offline isolated install smoke test
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps -w dist .
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import venv
+          from pathlib import Path
+
+          dist_dir = Path("dist").resolve()
+          wheels = sorted(dist_dir.glob("*.whl"))
+          assert wheels, f"No wheel built in {dist_dir}"
+
+          with tempfile.TemporaryDirectory(prefix="wheel-smoke-") as tmp:
+              tmp_path = Path(tmp)
+              venv_dir = tmp_path / "venv"
+              venv.create(venv_dir, with_pip=True)
+              bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+              py_exe = bin_dir / ("python.exe" if os.name == "nt" else "python")
+
+              subprocess.run(
+                  [
+                      str(py_exe),
+                      "-m",
+                      "pip",
+                      "install",
+                      "--no-deps",
+                      "--no-index",
+                      "--find-links",
+                      str(dist_dir),
+                      "agentic-self-heal-harness",
+                  ],
+                  check=True,
+                  cwd=str(tmp_path),
+              )
+
+              # Run outside the source repository so wheel package data is strictly verified.
+              proc = subprocess.run(
+                  [str(py_exe), "-m", "self_heal_harness", "demo", "run", "--json"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+                  cwd=str(tmp_path),
+              )
+              payload = json.loads(proc.stdout)
+              assert payload["baseline"]["status"] == "passed"
+              assert payload["scenario_1"]["ticket_status"] == "pending_review"
+              assert payload["scenario_2"]["attempt_2_status"] == "circuit_broken"
+              print("PASS: Offline wheel smoke test verified cleanly outside repository.")
+          PY

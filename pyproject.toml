@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentic-self-heal-harness"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency agentic engineering self-healing harness: verify, archive immutable evidence, triage deterministically, isolate fixes in git worktrees, and stop infinite loops with a ledger circuit breaker."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -52,4 +52,9 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-self_heal_harness = ["web/*"]
+self_heal_harness = [
+  "web/*",
+  "demo_templates/*",
+  "demo_templates/billing_service/*",
+  "demo_templates/tests/*",
+]
