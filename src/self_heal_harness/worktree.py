@@ -21,6 +21,9 @@ from self_heal_harness.models import DiffStats, GuardrailPolicy, WorktreeBootstr
 _ASSERT_LINE_RE = re.compile(
     r"\b(assert\b|expect\(|self\.assert|assertEqual|assertTrue|assertFalse|assertRaises|assertThrows)"
 )
+_SKIP_BYPASS_RE = re.compile(
+    r"(@\s*(?:unittest\.skip\w*|pytest\.mark\.(?:skip\w*|xfail))\b|\b(?:it|test|describe)\.skip\s*\(|#\[\s*ignore\b)"
+)
 _DIFF_MAX_CHARS = 16000
 
 
@@ -378,6 +381,7 @@ class WorktreeIsolator:
         removed = 0
         asserts_added = 0
         asserts_removed = 0
+        skip_bypasses_added = 0
         for line in unified_diff.splitlines():
             if line.startswith(("+++", "---", "@@", "diff --git", "index ", "new file", "deleted file")):
                 continue
@@ -385,6 +389,8 @@ class WorktreeIsolator:
                 added += 1
                 if _ASSERT_LINE_RE.search(line[1:]):
                     asserts_added += 1
+                if _SKIP_BYPASS_RE.search(line[1:]):
+                    skip_bypasses_added += 1
             elif line.startswith("-"):
                 removed += 1
                 if _ASSERT_LINE_RE.search(line[1:]):
@@ -408,6 +414,11 @@ class WorktreeIsolator:
             violations.append(
                 f"Net assertion removals detected (removed {asserts_removed}, added {asserts_added}); "
                 "weakening tests to force green builds is prohibited"
+            )
+        if active_policy.max_net_assertion_removals == 0 and skip_bypasses_added > 0:
+            violations.append(
+                f"Test-skip bypass detected ({skip_bypasses_added} added skip/xfail/ignore marker(s)); "
+                "skipping failing tests to force green builds is prohibited"
             )
 
         diff_truncated = len(unified_diff) > _DIFF_MAX_CHARS

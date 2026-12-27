@@ -143,6 +143,28 @@ class HarnessOrchestrator:
         )
         wt_display = str(Path(worktree_path).resolve()) if worktree_path else (ticket.worktree_path or "(isolated worktree)")
         g = self.config.guardrails
+        prior_lines: List[str] = []
+        if ticket.attempts > 1 and (ticket.last_error or ticket.reverify_summary or ticket.fix_summary):
+            prior_lines = [
+                "",
+                f"## Prior Attempt Critique (Attempt #{ticket.attempts - 1} Failed — Do Not Repeat)",
+                *(
+                    [f"- **Previous Fix Summary**: {self.redactor.redact_text(ticket.fix_summary[:400])}"]
+                    if ticket.fix_summary
+                    else []
+                ),
+                *(
+                    [f"- **Previous Re-verify Outcome**: {self.redactor.redact_text(ticket.reverify_summary[:400])}"]
+                    if ticket.reverify_summary
+                    else []
+                ),
+                *(
+                    [f"- **Last Error / Guardrail Feedback**: {self.redactor.redact_text(ticket.last_error[:600])}"]
+                    if ticket.last_error
+                    else []
+                ),
+                "- Diagnose why the previous hypothesis failed before editing; do NOT re-apply the same patch.",
+            ]
         return "\n".join(
             [
                 f"# Automated Self-Heal Ticket: {ticket.ticket_id}",
@@ -160,6 +182,7 @@ class HarnessOrchestrator:
                 f"- **Working Directory (Isolated Worktree)**: `{wt_display}`",
                 f"- **Likely Files**: {files_hint}",
                 f"- **Triage Note**: {triage.reason}",
+                *prior_lines,
                 "",
                 "## Redacted Failure Output",
                 "```text",
@@ -172,7 +195,7 @@ class HarnessOrchestrator:
                 "## Guardrails (Strictly Enforced)",
                 f"1. Modify at most **{g.max_files} files** and **{g.max_changed_lines} changed lines**.",
                 "2. Never touch `.env`, CI pipelines, deployment manifests, or credential files.",
-                "3. Never weaken or delete test assertions to force green builds.",
+                "3. Never weaken, skip (`@unittest.skip`/`xfail`), or delete test assertions to force green builds.",
                 "",
             ]
         )

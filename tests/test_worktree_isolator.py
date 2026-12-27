@@ -196,6 +196,27 @@ class WorktreeIsolatorTests(unittest.TestCase):
                 msg=f"Drift detected in demo template: {rel}",
             )
 
+    def test_guardrail_blocks_test_skip_bypass_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            policy = GuardrailPolicy(max_net_assertion_removals=0)
+            isolator = WorktreeIsolator(repo, root / "worktrees", guardrails=policy)
+            handle = isolator.create("TKT-SKIP")
+
+            test_file = handle.worktree_path / "tests" / "test_billing_service.py"
+            orig = test_file.read_text(encoding="utf-8")
+            test_file.write_text(
+                orig.replace("    def test_", "    @unittest.skip('flaky')\n    def test_", 1),
+                encoding="utf-8",
+            )
+            diff = isolator.inspect_diff(handle.worktree_path)
+            self.assertFalse(diff.guardrail_passed)
+            self.assertTrue(
+                any("skip" in v.lower() or "bypass" in v.lower() for v in diff.violations),
+                f"Expected skip-bypass guardrail violation, got: {diff.violations}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

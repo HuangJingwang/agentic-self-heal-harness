@@ -448,6 +448,46 @@ class CliAndServerTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_server_otel_trace_and_run_compare_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            state = root / "state"
+            ctrl = HarnessController(repo_root=repo, state_dir=state, demo_mode=True)
+            server, _ = create_http_server(host="127.0.0.1", port=0, controller=ctrl)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                ov0 = _http_json(f"{base}/api/overview")
+                self.assertIn("requires_token", ov0)
+                self.assertFalse(ov0["requires_token"])
+
+                r1 = _http_json(f"{base}/api/verify", method="POST", payload={})
+                inject_fixable_bug(ctrl._demo_repo_dir)
+                r2 = _http_json(f"{base}/api/verify", method="POST", payload={})
+                r1_id = r1["bundle"]["run_id"]
+                r2_id = r2["bundle"]["run_id"]
+
+                otel = _http_json(f"{base}/api/runs/{r2_id}/otel")
+                self.assertEqual(otel["convention"], "opentelemetry.semconv.gen_ai")
+                spans = otel["spans"]
+                self.assertGreaterEqual(len(spans), 3)
+                self.assertEqual(spans[0]["attributes"]["gen_ai.operation.name"], "invoke_agent")
+                self.assertEqual(spans[0]["status"], "ERROR")
+                # unit-tests failed after inject_fixable_bug, quote-contract passed -> status OK
+                by_tool = {s["attributes"].get("gen_ai.tool.name"): s for s in spans[1:]}
+                self.assertEqual(by_tool["unit-tests"]["status"], "ERROR")
+                self.assertEqual(by_tool["quote-contract"]["status"], "OK")
+
+                cmp_res = _http_json(f"{base}/api/runs/{r2_id}/compare?base={r1_id}")
+                self.assertIn("unit-tests", cmp_res["new_failures"])
+                self.assertTrue(cmp_res["digest_changed"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

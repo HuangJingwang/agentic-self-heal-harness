@@ -163,6 +163,7 @@ class HarnessController:
         return {
             "project_name": orch.config.project_name,
             "demo_mode": self.demo_mode,
+            "requires_token": bool(self.api_token),
             "busy": self._exec_lock.locked(),
             "adapter": orch.adapter.name,
             "adapters": list_adapter_statuses(orch.config),
@@ -199,6 +200,70 @@ class HarnessController:
         summary_md = orch.evidence_store.read_artifact(run_id, "summary.md") or ""
         data["summary_markdown"] = summary_md
         return data
+
+    def get_run_otel(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """Export an EvidenceBundle as an OpenTelemetry GenAI Semantic Conventions span tree."""
+        orch = self._current_orchestrator()
+        bundle = orch.evidence_store.get_bundle(run_id)
+        if bundle is None:
+            return None
+        trace_id = (bundle.content_digest or run_id).replace("-", "")[:32].ljust(32, "0")
+        root_span_id = trace_id[:16]
+        spans: List[Dict[str, Any]] = [
+            {
+                "trace_id": trace_id,
+                "span_id": root_span_id,
+                "parent_span_id": "",
+                "name": "invoke_agent self_heal_harness.verify",
+                "kind": "INTERNAL",
+                "status": "OK" if bundle.status == "passed" else "ERROR",
+                "duration_ms": bundle.duration_ms,
+                "attributes": {
+                    "gen_ai.operation.name": "invoke_agent",
+                    "gen_ai.agent.name": "agentic-self-heal-harness",
+                    "gen_ai.system": orch.adapter.name,
+                    "harness.run_id": bundle.run_id,
+                    "harness.project": orch.config.project_name,
+                    "harness.git_branch": bundle.git_branch or "",
+                    "harness.git_sha": bundle.git_sha or "",
+                    "harness.content_digest": bundle.content_digest,
+                    "harness.checks.total": bundle.total_checks,
+                    "harness.checks.passed": bundle.passed_checks,
+                    "harness.checks.failed": bundle.failed_checks,
+                },
+            }
+        ]
+        for idx, chk in enumerate(bundle.checks, start=1):
+            spans.append(
+                {
+                    "trace_id": trace_id,
+                    "span_id": f"{idx:016x}",
+                    "parent_span_id": root_span_id,
+                    "name": f"execute_tool {chk.kind}:{chk.check_id}",
+                    "kind": "CLIENT",
+                    "status": "OK" if chk.passed else "ERROR",
+                    "duration_ms": chk.duration_ms,
+                    "attributes": {
+                        "gen_ai.operation.name": "execute_tool",
+                        "gen_ai.tool.name": chk.check_id,
+                        "gen_ai.tool.type": chk.kind,
+                        "harness.check.name": chk.name,
+                        "harness.check.status": chk.status,
+                        "harness.check.exit_code": chk.exit_code if chk.exit_code is not None else -1,
+                    },
+                }
+            )
+        return {
+            "schema_url": "https://opentelemetry.io/schemas/1.30.0",
+            "convention": "opentelemetry.semconv.gen_ai",
+            "run_id": bundle.run_id,
+            "trace_id": trace_id,
+            "spans": spans,
+        }
+
+    def compare_runs(self, run_id: str, base_run_id: str) -> Optional[Dict[str, Any]]:
+        orch = self._current_orchestrator()
+        return orch.evidence_store.compare(base_run_id, run_id)
 
     def list_tickets(self, status: str = "all") -> Dict[str, Any]:
         orch = self._current_orchestrator()
@@ -563,6 +628,25 @@ def make_request_handler(
                 if path == "/api/runs":
                     limit = self._parse_int_param(qs, "limit", 30)
                     self._send_json(HTTPStatus.OK, controller.list_runs(limit=limit))
+                    return
+                if path.startswith("/api/runs/") and path.endswith("/otel"):
+                    run_id = urllib.parse.unquote(path[len("/api/runs/") : -len("/otel")])
+                    data = controller.get_run_otel(run_id)
+                    if data is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"})
+                    else:
+                        self._send_json(HTTPStatus.OK, data)
+                    return
+                if path.startswith("/api/runs/") and path.endswith("/compare"):
+                    run_id = urllib.parse.unquote(path[len("/api/runs/") : -len("/compare")])
+                    base_id = (qs.get("base") or [""])[0].strip()
+                    if not base_id:
+                        raise BadRequestError("Query parameter 'base' is required")
+                    data = controller.compare_runs(run_id, base_id)
+                    if data is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "run_not_found"})
+                    else:
+                        self._send_json(HTTPStatus.OK, data)
                     return
                 if path.startswith("/api/runs/"):
                     run_id = urllib.parse.unquote(path[len("/api/runs/") :])

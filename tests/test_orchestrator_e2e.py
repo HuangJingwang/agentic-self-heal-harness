@@ -351,6 +351,53 @@ class OrchestratorE2ETests(unittest.TestCase):
             prompt_text, wt_str = seen_prompts[0]
             self.assertIn(f"Working Directory (Isolated Worktree): {wt_str}", prompt_text)
 
+    def test_reflexion_prior_attempt_critique_injected_on_retry(self) -> None:
+        seen_prompts = []
+
+        class _FailOnceThenFixAdapter:
+            name = "fail-once"
+
+            def is_available(self) -> bool:
+                return True
+
+            def dispatch(self, context: AdapterContext) -> DispatchResult:
+                seen_prompts.append(context.prompt)
+                if len(seen_prompts) == 1:
+                    return DispatchResult(
+                        adapter_name=self.name,
+                        ok=False,
+                        summary="first attempt missed discount formula sign",
+                    )
+                calc = context.worktree_path / "billing_service" / "calculator.py"
+                calc.write_text(
+                    calc.read_text(encoding="utf-8").replace(
+                        "discounted = subtotal * (1.0 + discount_rate)  # BUG: wrong sign",
+                        "discounted = subtotal * (1.0 - discount_rate)",
+                    ),
+                    encoding="utf-8",
+                )
+                return DispatchResult(adapter_name=self.name, ok=True, summary="fixed on retry")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = materialize_demo_repo(root / "repo")
+            state = root / "state"
+            inject_fixable_bug(repo)
+            orch = HarnessOrchestrator(
+                config=build_demo_config(state_dir=str(state), max_attempts_per_fingerprint=3),
+                repo_root=repo,
+                state_dir=state,
+                adapter=_FailOnceThenFixAdapter(),
+            )
+            rep1 = orch.run_heal_cycle()
+            self.assertEqual(rep1.outcomes[0].ticket.status, TicketStatus.QUEUED)
+            rep2 = orch.run_heal_cycle()
+            self.assertEqual(rep2.outcomes[0].ticket.status, TicketStatus.PENDING_REVIEW)
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertNotIn("Prior Attempt Critique", seen_prompts[0])
+            self.assertIn("Prior Attempt Critique (Attempt #1 Failed", seen_prompts[1])
+            self.assertIn("Re-verification failed", seen_prompts[1])
+
 
 if __name__ == "__main__":
     unittest.main()

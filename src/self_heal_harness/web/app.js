@@ -7,8 +7,11 @@
     tickets: [],
     ledger: [],
     filter: "all",
+    search: "",
+    ledgerFilter: "all",
     selectedRunId: null,
     selectedTicketId: null,
+    busy: false,
   };
 
   function el(id) {
@@ -24,12 +27,60 @@
   }
 
   let toastTimer = null;
-  function showToast(msg) {
+  function showToast(msg, tone) {
     const node = el("toast");
+    const cls = tone ? `toast toast-${tone}` : "toast";
+    node.className = cls;
     node.textContent = msg;
-    node.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => node.classList.add("hidden"), 4500);
+    toastTimer = setTimeout(() => node.classList.add("hidden"), 4800);
+  }
+
+  function getApiToken() {
+    try {
+      return sessionStorage.getItem("self_heal_api_token") || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function setApiToken(tok) {
+    try {
+      if (tok) sessionStorage.setItem("self_heal_api_token", tok);
+      else sessionStorage.removeItem("self_heal_api_token");
+    } catch (_) {}
+  }
+
+  function confirmDialog(title, message, confirmLabel) {
+    const dlg = el("confirmModal");
+    if (!dlg || typeof dlg.showModal !== "function") {
+      return Promise.resolve(true);
+    }
+    el("confirmTitle").textContent = title;
+    el("confirmMessage").textContent = message;
+    el("btnConfirmOk").textContent = confirmLabel || "Confirm";
+    return new Promise((resolve) => {
+      const cleanup = (result) => {
+        el("btnConfirmOk").removeEventListener("click", onOk);
+        el("btnConfirmCancel").removeEventListener("click", onCancel);
+        dlg.removeEventListener("cancel", onCancel);
+        if (dlg.open) dlg.close();
+        resolve(result);
+      };
+      const onOk = () => cleanup(true);
+      const onCancel = () => cleanup(false);
+      el("btnConfirmOk").addEventListener("click", onOk);
+      el("btnConfirmCancel").addEventListener("click", onCancel);
+      dlg.addEventListener("cancel", onCancel);
+      dlg.showModal();
+    });
+  }
+
+  function openTokenModal() {
+    const dlg = el("tokenModal");
+    if (!dlg || typeof dlg.showModal !== "function") return;
+    el("tokenInput").value = getApiToken();
+    dlg.showModal();
   }
 
   async function api(path, options) {
@@ -38,6 +89,10 @@
       "X-Harness-Client": "studio-web",
       ...(opts.headers || {}),
     };
+    const tok = getApiToken();
+    if (tok) {
+      headers["X-Harness-Token"] = tok;
+    }
     if (opts.method && opts.method.toUpperCase() === "POST") {
       headers["Content-Type"] = "application/json";
     }
@@ -49,6 +104,9 @@
       data = { error: `HTTP ${resp.status}` };
     }
     if (!resp.ok) {
+      if (resp.status === 403 && data.error === "invalid_or_missing_token") {
+        openTokenModal();
+      }
       throw new Error(data.detail || data.error || `HTTP ${resp.status}`);
     }
     return data;
@@ -58,12 +116,10 @@
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
-        showToast(`Copied ${label}: ${text}`);
+        showToast(`Copied ${label}`, "pass");
         return;
       }
-    } catch (_) {
-      // Fall through to execCommand fallback
-    }
+    } catch (_) {}
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
@@ -73,32 +129,59 @@
     ta.select();
     try {
       document.execCommand("copy");
-      showToast(`Copied ${label}: ${text}`);
+      showToast(`Copied ${label}`, "pass");
     } catch (_) {
-      showToast(`Copy manually: ${text}`);
+      showToast(`Copy manually: ${text}`, "warn");
     } finally {
       document.body.removeChild(ta);
     }
   }
 
+  function downloadJson(filename, obj) {
+    const blob = new Blob([JSON.stringify(obj, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   function initTheme() {
-    const saved = localStorage.getItem("self_heal_theme") || "dark";
-    document.documentElement.setAttribute("data-theme", saved);
-    el("btnTheme").textContent = saved === "dark" ? "Light Theme" : "Dark Theme";
-    el("btnTheme").addEventListener("click", () => {
+    const saved = document.documentElement.getAttribute("data-theme") || "dark";
+    const btn = el("btnTheme");
+    btn.textContent = saved === "dark" ? "Light Theme" : "Dark Theme";
+    btn.addEventListener("click", (ev) => {
       const curr = document.documentElement.getAttribute("data-theme") || "dark";
       const next = curr === "dark" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("self_heal_theme", next);
-      el("btnTheme").textContent = next === "dark" ? "Light Theme" : "Dark Theme";
+      try { localStorage.setItem("self_heal_theme", next); } catch (_) {}
+      btn.textContent = next === "dark" ? "Light Theme" : "Dark Theme";
+      if (ev.detail > 0) btn.blur();
     });
   }
 
-  function syncModeControls(demoMode) {
+  function setBusyState(active, text) {
+    state.busy = Boolean(active);
+    const banner = el("busyBanner");
+    if (banner) {
+      banner.classList.toggle("hidden", !state.busy);
+      if (text) el("busyBannerText").textContent = text;
+    }
+    ["btnVerify", "btnRunHeal", "btnInjectFixable", "btnInjectStubborn", "btnResetDemo"].forEach((id) => {
+      const b = el(id);
+      if (b) b.disabled = state.busy;
+    });
+  }
+
+  function syncModeControls(demoMode, requiresToken) {
     el("btnRunHeal").classList.toggle("hidden", demoMode);
     el("btnInjectFixable").classList.toggle("hidden", !demoMode);
     el("btnInjectStubborn").classList.toggle("hidden", !demoMode);
     el("btnResetDemo").classList.toggle("hidden", !demoMode);
+    el("btnAuthToken").classList.toggle("hidden", !requiresToken);
 
     const empty = el("inspectorEmptyState");
     if (empty) {
@@ -111,22 +194,34 @@
   function renderOverview() {
     const ov = state.overview;
     if (!ov) return;
-    syncModeControls(Boolean(ov.demo_mode));
+    syncModeControls(Boolean(ov.demo_mode), Boolean(ov.requires_token));
+    if (ov.busy && !state.busy) {
+      setBusyState(true, "An execution cycle is currently running on the server...");
+    }
 
-    el("projectMeta").textContent = `${ov.project_name} · adapter:${ov.adapter}${ov.demo_mode ? " · interactive sandbox" : " · workspace"}`;
+    el("projectMeta").textContent = `${ov.project_name} · adapter:${ov.adapter}${ov.demo_mode ? " · sandbox" : ""}`;
     el("kpiTotalRuns").textContent = ov.kpi.total_runs;
     el("kpiRunsSplit").textContent = `${ov.kpi.passed_runs} pass / ${ov.kpi.failed_runs} fail`;
     el("kpiPassRate").textContent = `${ov.kpi.pass_rate}%`;
     el("kpiActive").textContent = ov.kpi.active_tickets;
     el("kpiPendingReview").textContent = ov.kpi.pending_review;
     el("kpiBreakerTrips").textContent = ov.kpi.breaker_trips;
-    el("kpiNeedsDecision").textContent = `${ov.kpi.needs_decision} needs decision · ${ov.kpi.circuit_broken} broken`;
+    el("kpiNeedsDecision").textContent = `${ov.kpi.needs_decision} decision · ${ov.kpi.circuit_broken} broken`;
 
     const br = ov.breaker;
     const cfg = ov.breaker_config;
     const badge = el("breakerStatusBadge");
-    badge.textContent = br.is_open ? `OPEN (${br.trip_layer})` : "CLOSED";
-    badge.className = `badge ${br.is_open ? "badge-fail" : "badge-pass"}`;
+    const brokenCnt = Number(ov.kpi.circuit_broken || 0);
+    if (br.is_open) {
+      badge.textContent = `GLOBAL OPEN (${br.trip_layer})`;
+      badge.className = "badge badge-fail";
+    } else if (brokenCnt > 0) {
+      badge.textContent = `TRIPPED (${brokenCnt} FP)`;
+      badge.className = "badge badge-warn";
+    } else {
+      badge.textContent = "CLOSED";
+      badge.className = "badge badge-pass";
+    }
 
     const used = br.total_dispatches_in_window;
     const max = br.max_total_dispatches || 1;
@@ -140,6 +235,20 @@
     el("cfgCooldown").textContent = `${cfg.cooldown_seconds}s`;
     el("cfgRecurrence").textContent = cfg.escalate_on_post_fix_recurrence ? "enabled" : "disabled";
     el("cfgGuardrail").textContent = `${ov.guardrails.max_files} files / ${ov.guardrails.max_changed_lines} lines`;
+
+    const adaptersBox = el("adapterPills");
+    const rawAdapters = ov.adapters;
+    const adapters = Array.isArray(rawAdapters)
+      ? rawAdapters
+      : (rawAdapters && typeof rawAdapters === "object" ? Object.values(rawAdapters) : []);
+    adaptersBox.innerHTML = adapters.map((ad) => {
+      const name = ad && ad.name ? ad.name : String(ad || "");
+      const isCur = name === ov.adapter || (ov.adapter === "rule_based_demo" && name === "demo");
+      const avail = Boolean(ad && ad.available);
+      return `<span class="adapter-pill ${isCur ? "is-active" : ""}" title="${esc((ad && ad.detail) || `${name} (${avail ? "available" : "unavailable"})`)}">
+        <span class="dot ${avail ? "dot-pass" : "dot-empty"}"></span>${esc(name)}${isCur ? " ★" : ""}
+      </span>`;
+    }).join("") || `<span class="muted">No adapters registered</span>`;
   }
 
   function renderTimeline() {
@@ -149,20 +258,24 @@
     const html = [];
 
     for (let i = 0; i < padCount; i += 1) {
-      html.push(`<div class="run-bar" aria-hidden="true" title="No run recorded"></div>`);
+      html.push(`<div class="run-bar" role="listitem" aria-hidden="true" title="No run recorded"></div>`);
     }
     for (const run of ordered) {
       const pass = run.status === "passed";
       const cls = `run-bar ${pass ? "is-pass" : "is-fail"} ${state.selectedRunId === run.run_id ? "selected" : ""}`;
+      const h = pass ? Math.min(44, Math.max(26, 24 + Number(run.total_checks || 1) * 4)) : 48;
       const tip = `${run.run_id} | ${run.status.toUpperCase()} | ${run.passed_checks}/${run.total_checks} checks | ${run.duration_ms}ms`;
       html.push(
-        `<button type="button" class="${cls}" data-run-id="${esc(run.run_id)}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`
+        `<button type="button" role="listitem" class="${cls}" style="height:${h}px" data-run-id="${esc(run.run_id)}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`
       );
     }
     container.innerHTML = html.join("");
     container.querySelectorAll("[data-run-id]").forEach((btn) => {
       btn.addEventListener("click", () => selectRun(btn.getAttribute("data-run-id")));
     });
+    // Auto-scroll timeline to newest (rightmost) bars on narrow viewports
+    const scroller = el("timelineScroll");
+    if (scroller) scroller.scrollLeft = scroller.scrollWidth;
   }
 
   async function selectRun(runId) {
@@ -191,11 +304,23 @@
           <span><strong>Run:</strong> <code class="mono">${esc(bundle.run_id)}</code></span>
           <span><strong>Status:</strong> <span class="badge badge-${bundle.status === "passed" ? "pass" : "fail"}">${esc(bundle.status)}</span></span>
           <span><strong>Git:</strong> <code class="mono">${esc(bundle.git_branch || "-")}@${esc(bundle.git_sha || "-")}</code></span>
-          <span><strong>Digest:</strong> <code class="mono">${esc(bundle.content_digest)}</code></span>
-          <button type="button" class="btn btn-subtle btn-sm ml-auto" id="btnCloseEvidence">Close</button>
+          <span><strong>Digest:</strong> <code class="mono">${esc((bundle.content_digest || "").slice(0, 12))}</code></span>
+          <div class="evidence-actions">
+            <button type="button" class="btn btn-subtle btn-sm" id="btnExportOtel">Export OTel GenAI Trace</button>
+            <button type="button" class="btn btn-subtle btn-sm" id="btnCloseEvidence">Close</button>
+          </div>
         </div>
         ${checksHtml}
       `;
+      el("btnExportOtel").addEventListener("click", async () => {
+        try {
+          const otel = await api(`/api/runs/${encodeURIComponent(runId)}/otel`);
+          downloadJson(`${runId}.otel-genai.json`, otel);
+          showToast(`Exported OTel GenAI trace (${(otel.spans || []).length} spans)`, "pass");
+        } catch (err) {
+          showToast(`OTel export failed: ${err.message}`, "fail");
+        }
+      });
       el("btnCloseEvidence").addEventListener("click", () => {
         state.selectedRunId = null;
         drawer.classList.add("hidden");
@@ -225,17 +350,14 @@
         files.push(current);
         continue;
       }
-
       if (!current) {
         current = { path: "patch.diff", added: 0, removed: 0, rows: [], oldLn: 0, newLn: 0 };
         files.push(current);
       }
-
       if (line.startsWith("index ") || line.startsWith("new file mode") || line.startsWith("deleted file mode") || line.startsWith("--- ") || line.startsWith("+++ ")) {
         current.rows.push({ kind: "meta", oldLn: "", newLn: "", text: line });
         continue;
       }
-
       if (line.startsWith("@@")) {
         const hm = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
         if (hm) {
@@ -245,24 +367,19 @@
         current.rows.push({ kind: "hunk", oldLn: "...", newLn: "...", text: line });
         continue;
       }
-
       if (line.startsWith("+")) {
         current.added += 1;
         current.rows.push({ kind: "add", oldLn: "", newLn: String(current.newLn || ""), text: line });
         if (current.newLn) current.newLn += 1;
         continue;
       }
-
       if (line.startsWith("-")) {
         current.removed += 1;
         current.rows.push({ kind: "del", oldLn: String(current.oldLn || ""), newLn: "", text: line });
         if (current.oldLn) current.oldLn += 1;
         continue;
       }
-
-      if (line === "" && current.rows.length === 0) {
-        continue;
-      }
+      if (line === "" && current.rows.length === 0) continue;
       current.rows.push({
         kind: "ctx",
         oldLn: current.oldLn ? String(current.oldLn) : "",
@@ -272,7 +389,6 @@
       if (current.oldLn) current.oldLn += 1;
       if (current.newLn) current.newLn += 1;
     }
-
     return files;
   }
 
@@ -281,7 +397,6 @@
     if (!diffText || !diffText.trim()) {
       return `<div class="muted mt-sm">No code diff recorded for this ticket.</div>`;
     }
-
     const truncated = Boolean((diffStats && diffStats.diff_truncated) || diffText.length >= 16000);
     const truncBanner = truncated
       ? `<div class="diff-truncation-banner" role="alert">Diff preview truncated at 16 KB. Inspect full patch locally via <code>git diff ${esc(branchName || "autofix/*")}</code>.</div>`
@@ -299,18 +414,18 @@
         );
       }).join("");
       return `
-        <div class="diff-file-card">
-          <div class="diff-file-header">
+        <details class="diff-file-card" open>
+          <summary class="diff-file-header">
             <span>${esc(f.path)}</span>
             <span class="diff-file-stats">
               <span class="diff-stat-add">+${f.added}</span>
               <span class="diff-stat-del">-${f.removed}</span>
             </span>
-          </div>
+          </summary>
           <div class="diff-viewer">
             <div class="diff-table">${rowsHtml}</div>
           </div>
-        </div>
+        </details>
       `;
     }).join("");
 
@@ -324,12 +439,8 @@
 
     const completedSet = new Set();
     if (currentIdx >= 0) {
-      for (let i = 0; i < currentIdx; i += 1) {
-        completedSet.add(steps[i]);
-      }
-      if (tk.status === "resolved") {
-        completedSet.add("resolved");
-      }
+      for (let i = 0; i < currentIdx; i += 1) completedSet.add(steps[i]);
+      if (tk.status === "resolved") completedSet.add("resolved");
     } else if (isHalted) {
       completedSet.add("queued");
       if (tk.attempts > 0) completedSet.add("running");
@@ -340,25 +451,41 @@
       }
     }
 
-    const baseHtml = steps.map((st) => {
+    const parts = steps.map((st) => {
       let cls = "fsm-step";
       if (completedSet.has(st)) cls += " is-done";
       if (tk.status === st) cls += " is-current";
       return `<span class="${cls}">${st}</span>`;
-    }).join("");
+    });
+    if (isHalted) parts.push(`<span class="fsm-step is-broken">${esc(tk.status)}</span>`);
+    return `<div class="fsm-track" aria-label="Ticket state machine">${parts.join('<span class="fsm-arrow" aria-hidden="true">→</span>')}</div>`;
+  }
 
-    const haltedHtml = isHalted ? `<span class="fsm-step is-broken">${esc(tk.status)}</span>` : "";
-    return `<div class="fsm-track" aria-label="Ticket state machine">${baseHtml}${haltedHtml}</div>`;
+  function updateFilterCounts() {
+    const counts = { all: state.tickets.length, pending_review: 0, circuit_broken: 0, needs_decision: 0, resolved: 0 };
+    for (const t of state.tickets) {
+      if (counts[t.status] !== undefined) counts[t.status] += 1;
+    }
+    const labels = { all: "All", pending_review: "Pending", circuit_broken: "Broken", needs_decision: "Decision", resolved: "Resolved" };
+    el("ticketFilters").querySelectorAll(".tab").forEach((tab) => {
+      const f = tab.getAttribute("data-filter") || "all";
+      tab.innerHTML = `${labels[f] || f} <span class="tab-count">${counts[f] ?? 0}</span>`;
+    });
   }
 
   function renderTickets() {
+    updateFilterCounts();
     const list = el("ticketList");
-    const filtered = state.filter === "all"
-      ? state.tickets
-      : state.tickets.filter((t) => t.status === state.filter);
+    const q = state.search.trim().toLowerCase();
+    const filtered = state.tickets.filter((t) => {
+      if (state.filter !== "all" && t.status !== state.filter) return false;
+      if (!q) return true;
+      const hay = `${t.ticket_id} ${t.title} ${t.fingerprint} ${t.category} ${t.branch_name || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
 
     if (!filtered.length) {
-      list.innerHTML = `<div class="empty-state">No tickets match filter <code>${esc(state.filter)}</code>.</div>`;
+      list.innerHTML = `<div class="empty-state">No tickets match current filter${q ? ` &ldquo;${esc(q)}&rdquo;` : ""}.</div>`;
       return;
     }
 
@@ -387,11 +514,13 @@
     state.selectedTicketId = ticketId;
     renderTickets();
     const box = el("ticketInspector");
+    box.innerHTML = `<div class="empty-state">Loading ticket ${esc(ticketId)}...</div>`;
     try {
       const tk = await api(`/api/tickets/${encodeURIComponent(ticketId)}`);
       const ds = tk.diff_stats;
+      const violations = (ds && Array.isArray(ds.violations)) ? ds.violations : [];
       const diffStatsLine = ds
-        ? `${ds.file_count} file(s) · +${ds.lines_added} / -${ds.lines_removed} lines · guardrails ${ds.guardrail_passed ? "PASS" : "BLOCKED"}`
+        ? `${ds.file_count} file(s) · +${ds.lines_added}/-${ds.lines_removed} · asserts +${ds.asserts_added || 0}/-${ds.asserts_removed || 0} · guardrails ${ds.guardrail_passed ? "PASS" : "BLOCKED"}`
         : "No diff captured";
 
       const canApprove = tk.status === "pending_review";
@@ -399,6 +528,15 @@
       const canEscalate = tk.status !== "resolved" && tk.status !== "needs_decision";
       const canReset = tk.status === "circuit_broken" || tk.status === "needs_decision" || (tk.breaker && tk.breaker.is_open);
       const checkoutCmd = tk.branch_name ? `git checkout ${tk.branch_name}` : "";
+      const rawDiff = (ds && ds.unified_diff) ? ds.unified_diff : "";
+
+      const evRows = (tk.events || []).slice().reverse().map((ev) =>
+        `<li>[${esc(ev.timestamp)}] <strong>${esc(ev.event_type)}</strong>: ${esc(ev.summary || `${ev.from_status} -> ${ev.to_status}`)}</li>`
+      ).join("");
+
+      const runLinks = (tk.evidence_run_ids || []).slice(-4).map((rid) =>
+        `<button type="button" class="btn btn-subtle btn-sm" data-inspect-run="${esc(rid)}">${esc(rid)}</button>`
+      ).join("");
 
       box.innerHTML = `
         <div class="ticket-top">
@@ -409,13 +547,24 @@
           <span class="badge badge-${esc(tk.status)}">${esc(tk.status)}</span>
         </div>
         ${renderFsmTrack(tk)}
-        ${tk.fix_summary ? `<div class="muted"><strong>Fix Summary:</strong> ${esc(tk.fix_summary)}</div>` : ""}
-        ${tk.reverify_summary ? `<div class="muted"><strong>Re-verify:</strong> ${esc(tk.reverify_summary)}</div>` : ""}
-        ${tk.reviewer_note ? `<div class="muted"><strong>Reviewer Note:</strong> ${esc(tk.reviewer_note)}</div>` : ""}
+        <div class="inspector-meta-grid">
+          ${tk.triage_reason ? `<div><strong>Triage:</strong> <span class="muted">${esc(tk.triage_reason)}</span></div>` : ""}
+          ${tk.fix_summary ? `<div><strong>Fix Summary:</strong> <span class="muted">${esc(tk.fix_summary)}</span></div>` : ""}
+          ${tk.reverify_summary ? `<div><strong>Re-verify:</strong> <span class="muted">${esc(tk.reverify_summary)}</span></div>` : ""}
+          ${tk.last_error ? `<div><strong>Last Error:</strong> <span class="muted" style="color:var(--fail)">${esc(tk.last_error)}</span></div>` : ""}
+          ${tk.reviewer_note ? `<div><strong>Reviewer Note:</strong> <span class="muted">${esc(tk.reviewer_note)}</span></div>` : ""}
+          ${tk.breaker ? `<div><strong>Fingerprint Breaker:</strong> <span class="mono muted">${esc(tk.breaker.is_open ? `OPEN (${tk.breaker.trip_layer})` : "CLOSED")} · attempts ${esc(tk.breaker.attempts_for_fingerprint)}/${esc(tk.breaker.max_attempts_per_fingerprint)}</span></div>` : ""}
+          ${runLinks ? `<div class="action-bar"><span class="muted"><strong>Evidence Runs:</strong></span>${runLinks}</div>` : ""}
+          ${violations.length ? `<ul class="violation-list">${violations.map((v) => `<li>Guardrail violation: ${esc(v)}</li>`).join("")}</ul>` : ""}
+        </div>
         ${tk.decision_summary ? `<div class="decision-box">${esc(tk.decision_summary)}</div>` : ""}
+        ${evRows ? `<details class="ticket-events-details"><summary>FSM Transition History (${(tk.events || []).length} events)</summary><ul class="ticket-events-list">${evRows}</ul></details>` : ""}
         <div class="diff-toolbar">
           <div class="muted"><strong>Isolated Worktree Diff:</strong> ${esc(diffStatsLine)}</div>
-          ${checkoutCmd ? `<button type="button" class="btn btn-subtle btn-sm" id="btnCopyCheckout">Copy <code>git checkout</code></button>` : ""}
+          <div class="diff-toolbar-btns">
+            ${rawDiff ? `<button type="button" class="btn btn-subtle btn-sm" id="btnCopyPatch">Copy Patch</button>` : ""}
+            ${checkoutCmd ? `<button type="button" class="btn btn-subtle btn-sm" id="btnCopyCheckout">Copy <code>git checkout</code></button>` : ""}
+          </div>
         </div>
         ${renderDiff(ds, tk.branch_name)}
         <div class="review-controls">
@@ -431,40 +580,45 @@
         </div>
       `;
 
+      box.querySelectorAll("[data-inspect-run]").forEach((btn) => {
+        btn.addEventListener("click", () => selectRun(btn.getAttribute("data-inspect-run")));
+      });
+
       const getNote = () => {
         const input = el("reviewNoteInput");
         return input ? input.value.trim() : "";
       };
 
-      if (checkoutCmd) {
+      if (rawDiff && el("btnCopyPatch")) {
+        el("btnCopyPatch").addEventListener("click", () => copyText(rawDiff, "unified patch"));
+      }
+      if (checkoutCmd && el("btnCopyCheckout")) {
         el("btnCopyCheckout").addEventListener("click", () => copyText(checkoutCmd, "checkout command"));
       }
       if (canApprove) {
         el("btnApproveTicket").addEventListener("click", () =>
-          runBusy("btnApproveTicket", () => reviewTicket(tk.ticket_id, "approve", getNote()))
+          runBusy("btnApproveTicket", "Approving and resolving ticket...", () => reviewTicket(tk.ticket_id, "approve", getNote()))
         );
       }
       if (canReject) {
-        el("btnRejectTicket").addEventListener("click", () => {
+        el("btnRejectTicket").addEventListener("click", async () => {
           const note = getNote();
-          if (!window.confirm(`Reject automated patch for ${tk.ticket_id} and route to needs_decision?`)) {
-            return;
-          }
-          runBusy("btnRejectTicket", () => reviewTicket(tk.ticket_id, "reject", note));
+          const ok = await confirmDialog("Reject Automated Patch", `Reject automated patch for ${tk.ticket_id} and route to needs_decision?`, "Reject Patch");
+          if (!ok) return;
+          runBusy("btnRejectTicket", "Rejecting patch...", () => reviewTicket(tk.ticket_id, "reject", note));
         });
       }
       if (canEscalate) {
         el("btnEscalateTicket").addEventListener("click", () =>
-          runBusy("btnEscalateTicket", () => reviewTicket(tk.ticket_id, "escalate", getNote()))
+          runBusy("btnEscalateTicket", "Escalating ticket...", () => reviewTicket(tk.ticket_id, "escalate", getNote()))
         );
       }
       if (canReset) {
-        el("btnResetTicketBreaker").addEventListener("click", () => {
+        el("btnResetTicketBreaker").addEventListener("click", async () => {
           const note = getNote();
-          if (!window.confirm(`Reset circuit breaker for fingerprint ${tk.fingerprint} and re-queue halted tickets?`)) {
-            return;
-          }
-          runBusy("btnResetTicketBreaker", () => resetBreaker(tk.fingerprint, false, note));
+          const ok = await confirmDialog("Reset Fingerprint Breaker", `Reset circuit breaker for fingerprint ${tk.fingerprint} and re-queue halted tickets?`, "Reset Breaker");
+          if (!ok) return;
+          runBusy("btnResetTicketBreaker", "Resetting fingerprint breaker...", () => resetBreaker(tk.fingerprint, false, note));
         });
       }
     } catch (err) {
@@ -473,22 +627,36 @@
   }
 
   function renderLedger() {
-    el("ledgerCount").textContent = `${state.ledger.length} events`;
+    const filtered = state.ledger.filter((ev) => {
+      if (state.ledgerFilter === "breaker") return ev.event_type === "breaker_tripped" || ev.event_type === "breaker_reset";
+      if (state.ledgerFilter === "review") return /review|approve|reject|escalate|heal|patch|resolved/i.test(ev.event_type || "");
+      return true;
+    });
+    el("ledgerCount").textContent = `${filtered.length}/${state.ledger.length}`;
     const feed = el("ledgerFeed");
-    if (!state.ledger.length) {
-      feed.innerHTML = `<div class="empty-state">No ledger events yet.</div>`;
+    if (!filtered.length) {
+      feed.innerHTML = `<div class="empty-state">No matching ledger events.</div>`;
       return;
     }
-    feed.innerHTML = state.ledger.map((ev) => `
-      <div class="ledger-row">
-        <div class="ledger-row-head">
-          <span class="ledger-type ${ev.event_type === "breaker_tripped" ? "is-trip" : ""}">${esc(ev.event_type)}</span>
-          <span class="muted">${esc(ev.timestamp)}</span>
-        </div>
-        <div>${esc(ev.summary || `${ev.from_status} -> ${ev.to_status}`)}</div>
-        <div class="mono muted">${esc(ev.ticket_id || "global")} ${ev.fingerprint ? "· fp:" + esc(ev.fingerprint) : ""}</div>
-      </div>
-    `).join("");
+    feed.innerHTML = filtered.map((ev) => {
+      const clickable = Boolean(ev.ticket_id && ev.ticket_id !== "global");
+      return `
+        <button type="button" class="ledger-row ${clickable ? "is-clickable" : ""}" ${clickable ? `data-jump-ticket="${esc(ev.ticket_id)}"` : "disabled"}>
+          <div class="ledger-row-head">
+            <span class="ledger-type ${ev.event_type === "breaker_tripped" ? "is-trip" : ""}">${esc(ev.event_type)}</span>
+            <span class="muted">${esc(ev.timestamp)}</span>
+          </div>
+          <div>${esc(ev.summary || `${ev.from_status} -> ${ev.to_status}`)}</div>
+          <div class="mono muted">${esc(ev.ticket_id || "global")} ${ev.fingerprint ? "· fp:" + esc(ev.fingerprint) : ""}</div>
+        </button>
+      `;
+    }).join("");
+    feed.querySelectorAll("[data-jump-ticket]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const tid = row.getAttribute("data-jump-ticket");
+        if (tid) selectTicket(tid);
+      });
+    });
   }
 
   async function refreshAll() {
@@ -496,7 +664,7 @@
       api("/api/overview"),
       api("/api/runs?limit=30"),
       api("/api/tickets"),
-      api("/api/ledger?limit=40"),
+      api("/api/ledger?limit=50"),
     ]);
     state.overview = ov;
     state.runs = runsRes.runs || [];
@@ -513,14 +681,16 @@
     }
   }
 
-  async function runBusy(buttonId, fn) {
+  async function runBusy(buttonId, bannerText, fn) {
     const btn = el(buttonId);
     if (btn) btn.disabled = true;
+    setBusyState(true, bannerText);
     try {
       await fn();
     } catch (err) {
-      showToast(`Error: ${err.message}`);
+      showToast(`Error: ${err.message}`, "fail");
     } finally {
+      setBusyState(false);
       if (btn) btn.disabled = false;
     }
   }
@@ -530,7 +700,7 @@
       method: "POST",
       body: JSON.stringify({ action, note: note || `Operator ${action} via Studio Console` }),
     });
-    showToast(`Ticket ${ticketId} updated (${action}).`);
+    showToast(`Ticket ${ticketId} updated (${action}).`, action === "approve" ? "pass" : "warn");
     await refreshAll();
   }
 
@@ -543,7 +713,7 @@
         note: note || "Operator reset from Studio Web Console",
       }),
     });
-    showToast(resetGlobal ? "Global circuit breaker and budget reset." : `Circuit breaker reset for ${fingerprint}.`);
+    showToast(resetGlobal ? "Global circuit breaker and budget reset." : `Circuit breaker reset for ${fingerprint}.`, "pass");
     await refreshAll();
   }
 
@@ -552,72 +722,120 @@
       tab.addEventListener("click", () => {
         el("ticketFilters").querySelectorAll(".tab").forEach((t) => {
           t.classList.remove("active");
-          t.setAttribute("aria-pressed", "false");
+          t.setAttribute("aria-selected", "false");
         });
         tab.classList.add("active");
-        tab.setAttribute("aria-pressed", "true");
+        tab.setAttribute("aria-selected", "true");
         state.filter = tab.getAttribute("data-filter") || "all";
         renderTickets();
       });
     });
 
-    el("btnVerify").addEventListener("click", () => runBusy("btnVerify", async () => {
+    el("ticketSearch").addEventListener("input", (e) => {
+      state.search = e.target.value || "";
+      renderTickets();
+    });
+
+    el("ledgerFilter").addEventListener("change", (e) => {
+      state.ledgerFilter = e.target.value || "all";
+      renderLedger();
+    });
+
+    el("btnRefresh").addEventListener("click", () => {
+      refreshAll().then(() => showToast("Workspace refreshed.", "pass")).catch((err) => showToast(err.message, "fail"));
+    });
+
+    el("btnAuthToken").addEventListener("click", openTokenModal);
+    el("btnTokenCancel").addEventListener("click", () => el("tokenModal").close());
+    el("btnTokenSave").addEventListener("click", () => {
+      setApiToken(el("tokenInput").value.trim());
+      el("tokenModal").close();
+      showToast("API token saved for this session.", "pass");
+    });
+
+    el("btnVerify").addEventListener("click", () => runBusy("btnVerify", "Running verification checks & archiving redacted evidence...", async () => {
       const res = await api("/api/verify", { method: "POST", body: "{}" });
-      showToast(`Verify ${res.bundle.run_id}: ${res.bundle.status.toUpperCase()}`);
+      const passed = res.bundle.status === "passed";
+      showToast(`Verify ${res.bundle.run_id}: ${res.bundle.status.toUpperCase()} — click bar in timeline to inspect.`, passed ? "pass" : "fail");
       await refreshAll();
-      await selectRun(res.bundle.run_id);
     }));
 
-    el("btnRunHeal").addEventListener("click", () => runBusy("btnRunHeal", async () => {
+    el("btnRunHeal").addEventListener("click", () => runBusy("btnRunHeal", "Executing 6-stage Verify -> Triage -> Isolated Worktree Self-Heal...", async () => {
       const res = await api("/api/heal", { method: "POST", body: "{}" });
       const oc = ((res.report || {}).outcomes || [])[0];
-      showToast(oc ? `Heal ${oc.ticket.ticket_id} -> ${oc.ticket.status} (${oc.action_taken})` : res.report.summary);
+      showToast(oc ? `Heal ${oc.ticket.ticket_id} -> ${oc.ticket.status} (${oc.action_taken})` : res.report.summary, "pass");
       await refreshAll();
-      if (oc) await selectTicket(oc.ticket.ticket_id);
+      if (oc && oc.ticket) await selectTicket(oc.ticket.ticket_id);
     }));
 
-    el("btnInjectFixable").addEventListener("click", () => runBusy("btnInjectFixable", async () => {
+    el("btnInjectFixable").addEventListener("click", () => runBusy("btnInjectFixable", "Injecting bug & executing 6-stage isolated worktree self-heal...", async () => {
       const res = await api("/api/demo/inject-fixable", { method: "POST", body: "{}" });
       const oc = (res.report.outcomes || [])[0];
-      showToast(oc ? `Auto-healed ${oc.ticket.ticket_id} on ${oc.ticket.branch_name} -> ${oc.ticket.status}` : res.report.summary);
+      showToast(oc ? `Auto-healed ${oc.ticket.ticket_id} on ${oc.ticket.branch_name} -> ${oc.ticket.status}` : res.report.summary, "pass");
       await refreshAll();
       if (oc && oc.ticket && oc.ticket.ticket_id) await selectTicket(oc.ticket.ticket_id);
     }));
 
-    el("btnInjectStubborn").addEventListener("click", () => runBusy("btnInjectStubborn", async () => {
+    el("btnInjectStubborn").addEventListener("click", () => runBusy("btnInjectStubborn", "Injecting stubborn conflict until 4-layer Circuit Breaker trips...", async () => {
       const res = await api("/api/demo/inject-stubborn", { method: "POST", body: "{}" });
       const oc = ((res.latest_report || {}).outcomes || [])[0];
-      showToast(oc ? `Circuit Breaker tripped on ${oc.ticket.ticket_id} (${oc.ticket.status}) after ${res.cycles_executed} cycles` : "Stubborn scenario completed.");
+      showToast(oc ? `Circuit Breaker tripped on ${oc.ticket.ticket_id} (${oc.ticket.status}) after ${res.cycles_executed} cycles` : "Stubborn scenario completed.", "warn");
       await refreshAll();
       if (oc && oc.ticket && oc.ticket.ticket_id) await selectTicket(oc.ticket.ticket_id);
     }));
 
-    el("btnResetDemo").addEventListener("click", () => {
-      if (!window.confirm("Reset the interactive demo sandbox, ledger, and evidence archive to a clean baseline?")) {
-        return;
-      }
-      runBusy("btnResetDemo", async () => {
+    el("btnResetDemo").addEventListener("click", async () => {
+      const ok = await confirmDialog("Reset Demo Sandbox", "Reset the interactive demo sandbox, ledger, and evidence archive to a clean baseline?", "Reset Sandbox");
+      if (!ok) return;
+      runBusy("btnResetDemo", "Resetting demo sandbox...", async () => {
         await api("/api/demo/reset", { method: "POST", body: "{}" });
         state.selectedRunId = null;
         state.selectedTicketId = null;
         el("evidenceDrawer").classList.add("hidden");
         el("ticketInspector").innerHTML = `<div class="empty-state" id="inspectorEmptyState">Demo sandbox reset to clean baseline.</div>`;
-        showToast("Demo sandbox reset.");
+        showToast("Demo sandbox reset.", "pass");
         await refreshAll();
       });
     });
 
-    el("btnResetGlobalBreaker").addEventListener("click", () => {
-      if (!window.confirm("Reset the global circuit breaker budget window and re-queue all halted tickets?")) {
-        return;
-      }
-      runBusy("btnResetGlobalBreaker", async () => {
+    el("btnResetGlobalBreaker").addEventListener("click", async () => {
+      const ok = await confirmDialog("Reset Global Circuit Breaker", "Reset the global circuit breaker budget window and re-queue all halted tickets?", "Reset Global Breaker");
+      if (!ok) return;
+      runBusy("btnResetGlobalBreaker", "Resetting global breaker...", async () => {
         await resetBreaker("", true, "Global operator reset from Studio Console");
       });
+    });
+
+    // Keyboard shortcuts: '/' focus ticket search, 'r' refresh, 'Escape' close evidence drawer
+    document.addEventListener("keydown", (ev) => {
+      const tag = ev.target && ev.target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (ev.key === "Escape") ev.target.blur();
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === "/") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const inp = el("ticketSearch");
+        if (inp) {
+          requestAnimationFrame(() => {
+            inp.focus();
+            inp.select();
+          });
+        }
+      } else if (ev.key === "r" || ev.key === "R") {
+        ev.preventDefault();
+        refreshAll().then(() => showToast("Refreshed.", "pass")).catch(() => {});
+      } else if (ev.key === "Escape" && state.selectedRunId) {
+        state.selectedRunId = null;
+        el("evidenceDrawer").classList.add("hidden");
+        renderTimeline();
+      }
     });
   }
 
   initTheme();
   wireControls();
-  refreshAll().catch((err) => showToast(`Initial load failed: ${err.message}`));
+  refreshAll().catch((err) => showToast(`Initial load failed: ${err.message}`, "fail"));
 })();

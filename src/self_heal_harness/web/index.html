@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Agentic Self-Heal Harness — Studio Console</title>
+  <script src="/theme-init.js"></script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -16,7 +17,10 @@
       </div>
     </div>
     <div class="topbar-actions">
-      <button type="button" class="btn btn-subtle" id="btnVerify" title="Run verification suite and archive evidence">
+      <button type="button" class="btn btn-subtle" id="btnRefresh" title="Refresh workspace state (R)">
+        Refresh
+      </button>
+      <button type="button" class="btn btn-subtle" id="btnVerify" title="Run verification suite and archive redacted evidence">
         Verify
       </button>
       <button type="button" class="btn btn-primary hidden" id="btnRunHeal" title="Execute full 6-stage Verify -> Triage -> Isolated Worktree Self-Heal cycle">
@@ -26,13 +30,16 @@
         Inject Bug &amp; Auto-Heal
       </button>
       <button type="button" class="btn btn-danger-outline hidden" id="btnInjectStubborn" title="Inject an unfixable conflict to watch the Circuit Breaker trip">
-        Trip Circuit Breaker
+        Trip Breaker
       </button>
       <button type="button" class="btn btn-subtle hidden" id="btnResetDemo" title="Reset interactive demo sandbox">
         Reset Demo
       </button>
+      <button type="button" class="btn btn-subtle hidden" id="btnAuthToken" title="Configure Studio API token">
+        API Token
+      </button>
       <button type="button" class="btn btn-subtle" id="btnTheme" title="Toggle Dark / Light Theme" aria-label="Toggle dark or light theme">
-        Theme
+        Light Theme
       </button>
     </div>
   </header>
@@ -40,6 +47,12 @@
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <main class="shell">
+    <!-- Live 6-Stage Pipeline Indicator (visible while an execution is running) -->
+    <div id="busyBanner" class="busy-banner hidden" role="status" aria-live="polite">
+      <span class="busy-spinner" aria-hidden="true"></span>
+      <span id="busyBannerText">Executing isolated verification &amp; self-heal cycle...</span>
+    </div>
+
     <!-- Unified KPI Strip -->
     <section class="kpi-strip" aria-label="Key metrics">
       <article class="kpi-card">
@@ -62,7 +75,7 @@
         <div class="kpi-value" id="kpiPendingReview">0</div>
         <div class="kpi-foot">Verified in isolated worktrees</div>
       </article>
-      <article class="kpi-card kpi-crimson">
+      <article class="kpi-card kpi-crimson kpi-span-mobile">
         <div class="kpi-label">Breaker Trips</div>
         <div class="kpi-value" id="kpiBreakerTrips">0</div>
         <div class="kpi-foot" id="kpiNeedsDecision">0 needs decision</div>
@@ -74,7 +87,7 @@
       <div class="panel-head">
         <div>
           <h2>30-Run Verification Health Timeline</h2>
-          <span class="muted">Select any bar to inspect its immutable, redacted Evidence Bundle.</span>
+          <span class="muted">Click any bar to inspect its immutable redacted Evidence Bundle or export an OTel GenAI trace.</span>
         </div>
         <div class="legend" aria-label="Timeline legend">
           <span class="legend-item"><span class="dot dot-pass"></span>Pass</span>
@@ -82,7 +95,7 @@
           <span class="legend-item"><span class="dot dot-empty"></span>Empty</span>
         </div>
       </div>
-      <div class="timeline-scroll">
+      <div class="timeline-scroll" id="timelineScroll">
         <div class="timeline-bars" id="timelineBars" role="list"></div>
       </div>
       <div class="evidence-drawer hidden" id="evidenceDrawer"></div>
@@ -92,17 +105,26 @@
     <section class="studio-grid">
       <!-- Left: Self-Heal Ticket Board + State Machine + Diff Review -->
       <div class="panel tickets-panel">
-        <div class="panel-head">
+        <div class="panel-head tickets-head">
           <div>
             <h2>Self-Heal Tickets &amp; Diff Review</h2>
-            <span class="muted">Isolated <code>autofix/*</code> branches — main workspace stays untouched.</span>
+            <span class="muted">Isolated <code>autofix/*</code> worktrees — main workspace stays untouched.</span>
           </div>
-          <div class="filter-tabs" id="ticketFilters" role="tablist" aria-label="Filter tickets by status">
-            <button type="button" class="tab active" data-filter="all" aria-pressed="true">All</button>
-            <button type="button" class="tab" data-filter="pending_review" aria-pressed="false">Pending Review</button>
-            <button type="button" class="tab" data-filter="circuit_broken" aria-pressed="false">Circuit Broken</button>
-            <button type="button" class="tab" data-filter="needs_decision" aria-pressed="false">Needs Decision</button>
-            <button type="button" class="tab" data-filter="resolved" aria-pressed="false">Resolved</button>
+          <div class="tickets-controls">
+            <input
+              type="search"
+              id="ticketSearch"
+              class="search-input"
+              placeholder="Filter tickets, fingerprint, branch... (/)"
+              aria-label="Filter tickets"
+            />
+            <div class="filter-tabs" id="ticketFilters" role="tablist" aria-label="Filter tickets by status">
+              <button type="button" class="tab active" role="tab" data-filter="all" aria-selected="true">All</button>
+              <button type="button" class="tab" role="tab" data-filter="pending_review" aria-selected="false">Pending</button>
+              <button type="button" class="tab" role="tab" data-filter="circuit_broken" aria-selected="false">Broken</button>
+              <button type="button" class="tab" role="tab" data-filter="needs_decision" aria-selected="false">Decision</button>
+              <button type="button" class="tab" role="tab" data-filter="resolved" aria-selected="false">Resolved</button>
+            </div>
           </div>
         </div>
 
@@ -110,18 +132,18 @@
 
         <div class="ticket-inspector" id="ticketInspector">
           <div class="empty-state" id="inspectorEmptyState">
-            Select a ticket above to inspect its FSM progress, isolated worktree diff, and review controls.
+            Select a ticket above to inspect its FSM progress, isolated worktree diff, guardrail checks, and review controls.
           </div>
         </div>
       </div>
 
-      <!-- Right: Circuit Breaker & Budget Monitor + Append-Only Audit Ledger -->
+      <!-- Right: Circuit Breaker & Budget Monitor + Adapter Matrix + Append-Only Audit Ledger -->
       <div class="side-stack">
         <article class="panel breaker-panel">
           <div class="panel-head">
             <div>
               <h2>Circuit Breaker &amp; Budget</h2>
-              <span class="muted">Multi-layer loop protection</span>
+              <span class="muted">4-layer loop &amp; blast-radius protection</span>
             </div>
             <span class="badge badge-pass" id="breakerStatusBadge">CLOSED</span>
           </div>
@@ -141,6 +163,11 @@
             <div><dt>Guardrail Blast Radius</dt><dd class="mono" id="cfgGuardrail">4 files / 120 lines</dd></div>
           </dl>
 
+          <div class="adapters-block">
+            <div class="adapters-head">Registered Agent Adapters</div>
+            <div class="adapter-pills" id="adapterPills"></div>
+          </div>
+
           <div class="breaker-actions">
             <button type="button" class="btn btn-subtle btn-sm" id="btnResetGlobalBreaker">
               Reset Breaker &amp; Budget
@@ -152,15 +179,47 @@
           <div class="panel-head">
             <div>
               <h2>Append-Only Audit Ledger</h2>
-              <span class="muted">Immutable JSONL state transitions</span>
+              <span class="muted">Click any ticket event to jump directly to its diff</span>
             </div>
-            <span class="mono muted" id="ledgerCount">0 events</span>
+            <div class="ledger-head-right">
+              <select id="ledgerFilter" class="select-sm" aria-label="Filter ledger events">
+                <option value="all">All events</option>
+                <option value="breaker">Breaker trips</option>
+                <option value="review">Reviews &amp; heals</option>
+              </select>
+              <span class="mono muted" id="ledgerCount">0</span>
+            </div>
           </div>
           <div class="ledger-feed" id="ledgerFeed"></div>
         </article>
       </div>
     </section>
   </main>
+
+  <!-- Styled Accessible Confirmation Modal (replaces native window.confirm) -->
+  <dialog id="confirmModal" class="studio-modal" aria-labelledby="confirmTitle">
+    <form method="dialog" class="modal-card">
+      <h3 id="confirmTitle">Confirm Action</h3>
+      <p id="confirmMessage" class="muted"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-subtle" id="btnConfirmCancel">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btnConfirmOk">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- API Token Configuration Modal (supports --api-token mode cleanly) -->
+  <dialog id="tokenModal" class="studio-modal" aria-labelledby="tokenTitle">
+    <form method="dialog" class="modal-card">
+      <h3 id="tokenTitle">Studio API Token</h3>
+      <p class="muted">This server requires <code>X-Harness-Token</code> for write actions. Stored only in this browser tab's <code>sessionStorage</code>.</p>
+      <input type="password" id="tokenInput" class="review-note-input" placeholder="Paste API token..." autocomplete="off" />
+      <div class="modal-actions">
+        <button type="button" class="btn btn-subtle" id="btnTokenCancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnTokenSave">Save Token</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/app.js"></script>
 </body>
