@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [
-  { name = "Agentic Self-Heal Harness Contributors" },
+  { name = "Aster.H (HuangJingwang)" },
 ]
 keywords = [
   "ai-agents",
@@ -39,10 +39,10 @@ dependencies = []
 heal-harness = "self_heal_harness.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/example-org/agentic-self-heal-harness"
-Documentation = "https://github.com/example-org/agentic-self-heal-harness#readme"
-Repository = "https://github.com/example-org/agentic-self-heal-harness"
-Issues = "https://github.com/example-org/agentic-self-heal-harness/issues"
+Homepage = "https://github.com/HuangJingwang/agentic-self-heal-harness"
+Documentation = "https://github.com/HuangJingwang/agentic-self-heal-harness#readme"
+Repository = "https://github.com/HuangJingwang/agentic-self-heal-harness"
+Issues = "https://github.com/HuangJingwang/agentic-self-heal-harness/issues"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

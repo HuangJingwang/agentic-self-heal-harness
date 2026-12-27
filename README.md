@@ -54,7 +54,7 @@ flowchart LR
 No external packages required — runs straight from Python stdlib:
 
 ```bash
-git clone https://github.com/example-org/agentic-self-heal-harness.git
+git clone https://github.com/HuangJingwang/agentic-self-heal-harness.git
 cd agentic-self-heal-harness
 
 # Run Scenario 1 (auto-fixable bug -> worktree patch -> re-verify green -> pending_review)
