@@ -3,22 +3,44 @@
 from __future__ import annotations
 
 import os
-import subprocess
+import re
 import tempfile
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from self_heal_harness.adapters import AdapterContext
+from self_heal_harness.adapters.subprocess_runner import SubprocessRunner, run_managed_subprocess
 from self_heal_harness.models import DispatchResult
+from self_heal_harness.redactor import SecretRedactor
 
-SubprocessRunner = Callable[..., subprocess.CompletedProcess]
+_PLACEHOLDER_RE = re.compile(r"\{(worktree|prompt_file|ticket_id|branch|fingerprint|check_id)\}")
+
+
+def _validate_command_template(command_template: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(command_template, (str, bytes, bytearray, Mapping)) or not isinstance(
+        command_template, Iterable
+    ):
+        raise TypeError(
+            "command_template must be a sequence of argv strings (e.g. ['my-agent', '{prompt_file}']), "
+            f"got {type(command_template).__name__}"
+        )
+    parts: List[str] = []
+    for item in command_template:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"Each element of command_template must be a str, got {type(item).__name__}"
+            )
+        parts.append(item)
+    return tuple(parts)
 
 
 class ShellAgentAdapter:
-    """Dispatches any custom agent command template with safe argv placeholder substitution.
+    """Dispatches any custom agent command template with safe whitelist placeholder substitution.
 
-    Supported placeholders in `command_template` items:
+    Supported placeholders in `command_template` items (other `{...}` tokens such as
+    awk `{print $1}` or inline JSON are left untouched):
       - `{worktree}`: absolute path to the isolated git worktree
       - `{prompt_file}`: temporary Markdown file containing the structured heal brief
       - `{ticket_id}`: ticket identifier
@@ -35,10 +57,12 @@ class ShellAgentAdapter:
         *,
         timeout_seconds: float = 240.0,
         runner: Optional[SubprocessRunner] = None,
+        redactor: Optional[SecretRedactor] = None,
     ) -> None:
-        self.command_template = tuple(str(part) for part in command_template)
+        self.command_template = _validate_command_template(command_template)
         self.timeout_seconds = float(timeout_seconds)
-        self._runner = runner or subprocess.run
+        self._runner = runner
+        self._redactor = redactor or SecretRedactor()
 
     def is_available(self) -> bool:
         return len(self.command_template) > 0
@@ -62,7 +86,7 @@ class ShellAgentAdapter:
                 handle.write(context.prompt)
             prompt_file = Path(tmp_name)
 
-            mapping = {
+            mapping: Dict[str, str] = {
                 "worktree": str(context.worktree_path),
                 "prompt_file": str(prompt_file),
                 "ticket_id": context.ticket.ticket_id,
@@ -70,48 +94,62 @@ class ShellAgentAdapter:
                 "fingerprint": context.ticket.fingerprint,
                 "check_id": context.ticket.check_id,
             }
-            cmd: List[str] = [part.format(**mapping) for part in self.command_template]
-            env = os.environ.copy()
-            env.update(context.extra_env)
-            env["SELF_HEAL_WORKTREE"] = str(context.worktree_path)
-            env["SELF_HEAL_TICKET_ID"] = context.ticket.ticket_id
-            env["SELF_HEAL_PROMPT_FILE"] = str(prompt_file)
+            cmd: List[str] = [
+                _PLACEHOLDER_RE.sub(lambda m: mapping[m.group(1)], part)
+                for part in self.command_template
+            ]
+            extra_env = dict(context.extra_env)
+            extra_env.update(
+                {
+                    "SELF_HEAL_WORKTREE": str(context.worktree_path),
+                    "SELF_HEAL_TICKET_ID": context.ticket.ticket_id,
+                    "SELF_HEAL_PROMPT_FILE": str(prompt_file),
+                    "SELF_HEAL_BRANCH": context.ticket.branch_name,
+                    "SELF_HEAL_FINGERPRINT": context.ticket.fingerprint,
+                    "SELF_HEAL_CHECK_ID": context.ticket.check_id,
+                }
+            )
 
             timeout = min(self.timeout_seconds, context.timeout_seconds)
-            proc = self._runner(
+            res = run_managed_subprocess(
                 cmd,
-                cwd=str(context.worktree_path),
-                env=env,
-                capture_output=True,
-                text=True,
+                cwd=context.worktree_path,
                 timeout=timeout,
+                extra_env=extra_env,
+                input_text=None,
+                redactor=self._redactor,
+                runner=self._runner,
             )
+            if res.timed_out:
+                return DispatchResult(
+                    adapter_name=self.name,
+                    ok=False,
+                    summary=f"ShellAgent command timed out after {timeout:.0f}s",
+                    exit_code=124,
+                    duration_ms=res.duration_ms,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                    metadata={"command": [self._redactor.redact_text(p) for p in cmd], "timed_out": True},
+                )
             return DispatchResult(
                 adapter_name=self.name,
-                ok=proc.returncode == 0,
-                summary=f"ShellAgent command exited with code {proc.returncode}",
-                exit_code=proc.returncode,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                stdout=(proc.stdout or "")[-4000:],
-                stderr=(proc.stderr or "")[-4000:],
-                metadata={"command": cmd},
-            )
-        except subprocess.TimeoutExpired:
-            return DispatchResult(
-                adapter_name=self.name,
-                ok=False,
-                summary=f"ShellAgent command timed out after {self.timeout_seconds:.0f}s",
-                exit_code=124,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=res.returncode == 0,
+                summary=f"ShellAgent command exited with code {res.returncode}",
+                exit_code=res.returncode,
+                duration_ms=res.duration_ms,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                metadata={"command": [self._redactor.redact_text(p) for p in cmd]},
             )
         except Exception as exc:
+            redacted_err = self._redactor.redact_text(str(exc))
             return DispatchResult(
                 adapter_name=self.name,
                 ok=False,
-                summary=f"ShellAgent execution error: {exc}",
+                summary=f"ShellAgent execution error: {redacted_err}",
                 exit_code=1,
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
-                stderr=str(exc),
+                stderr=redacted_err[-4000:],
             )
         finally:
             if prompt_file is not None:

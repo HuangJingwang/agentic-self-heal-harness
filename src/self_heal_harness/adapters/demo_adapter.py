@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple, Union
 
 from self_heal_harness.adapters import AdapterContext
 from self_heal_harness.models import DispatchResult
@@ -19,6 +19,25 @@ class FixRule:
     find_text: str
     replace_text: str
     description: str = ""
+
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> FixRule:
+        return cls(
+            name=str(raw.get("name") or "custom-rule"),
+            file_glob=str(raw["file_glob"]),
+            find_text=str(raw["find_text"]),
+            replace_text=str(raw["replace_text"]),
+            description=str(raw.get("description") or ""),
+        )
+
+
+def _coerce_fix_rule(item: Union[FixRule, Mapping[str, Any]]) -> FixRule:
+    if isinstance(item, FixRule):
+        return item
+    if isinstance(item, Mapping):
+        return FixRule.from_dict(item)
+    raise TypeError(f"Expected FixRule or mapping for rule, got {type(item).__name__}")
 
 
 BUILTIN_DEMO_RULES: Tuple[FixRule, ...] = (
@@ -67,10 +86,10 @@ class RuleBasedDemoAdapter:
     def __init__(
         self,
         *,
-        rules: Optional[Sequence[FixRule]] = None,
+        rules: Optional[Sequence[Union[FixRule, Mapping[str, Any]]]] = None,
         allow_builtin_demo_rules: bool = True,
     ) -> None:
-        collected: List[FixRule] = list(rules or ())
+        collected: List[FixRule] = [_coerce_fix_rule(r) for r in (rules or ())]
         if allow_builtin_demo_rules:
             collected.extend(BUILTIN_DEMO_RULES)
         self.rules = tuple(collected)

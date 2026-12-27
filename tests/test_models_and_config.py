@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -13,7 +15,13 @@ _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from self_heal_harness.config import init_workspace_config, load_config, parse_simple_yaml
+from self_heal_harness.config import (
+    ConfigParseError,
+    init_workspace_config,
+    load_config,
+    parse_simple_yaml,
+    parse_yaml,
+)
 from self_heal_harness.models import (
     CheckResult,
     CheckSpec,
@@ -31,6 +39,7 @@ from self_heal_harness.models import (
     LedgerEvent,
     TicketStatus,
     TriageDecision,
+    WorktreeBootstrapConfig,
 )
 
 
@@ -115,8 +124,105 @@ class ModelsAndConfigTests(unittest.TestCase):
             checks=(spec,),
             guardrails=GuardrailPolicy(max_files=3),
             circuit_breaker=CircuitBreakerConfig(max_attempts_per_fingerprint=2),
+            worktree_bootstrap=WorktreeBootstrapConfig(
+                symlink_paths=(".venv", "node_modules"),
+                setup_commands=(("echo", "ready"),),
+            ),
+            allow_dirty=True,
+            reverify_all_required=False,
         )
         self.assertEqual(HarnessConfig.from_dict(cfg.to_dict()), cfg)
+
+    def test_guardrail_policy_allows_password_reset_code_and_blocks_secrets(self) -> None:
+        policy = GuardrailPolicy()
+        rxs = [re.compile(p, re.IGNORECASE) for p in policy.forbidden_path_patterns]
+
+        def is_blocked(path: str) -> bool:
+            return any(rx.search(path) for rx in rxs)
+
+        self.assertFalse(is_blocked("src/auth/password_reset.py"))
+        self.assertFalse(is_blocked("services/password_hasher.py"))
+        self.assertTrue(is_blocked(".env"))
+        self.assertTrue(is_blocked("config/.env.production"))
+        self.assertTrue(is_blocked("secrets/db.yaml"))
+        self.assertTrue(is_blocked("config/app_secret.json"))
+        self.assertTrue(is_blocked("credentials.json"))
+        self.assertTrue(is_blocked("tls/server.pem"))
+        self.assertTrue(is_blocked(".github/workflows/ci.yml"))
+
+    def test_parse_simple_yaml_doc_markers_same_indent_lists_escapes_and_colon_strings(self) -> None:
+        raw = """---
+project_name: "quote \\"escaped\\" svc"
+notes: 'it''s valid'
+checks:
+- id: unit-tests
+  kind: shell
+  name: Unit Suite
+  params:
+    command: ["python3", "-m", "unittest"]
+    messages:
+    - "error: something happened"
+    - 'warn: single quoted'
+    - Failed to connect: retry later
+    - {key: "val: 1"}
+...
+"""
+        parsed = parse_simple_yaml(raw)
+        self.assertEqual(parsed["project_name"], 'quote "escaped" svc')
+        self.assertEqual(parsed["notes"], "it's valid")
+        self.assertEqual(len(parsed["checks"]), 1)
+        msgs = parsed["checks"][0]["params"]["messages"]
+        self.assertEqual(
+            msgs,
+            [
+                "error: something happened",
+                "warn: single quoted",
+                "Failed to connect: retry later",
+                {"key": "val: 1"},
+            ],
+        )
+
+    def test_parse_simple_yaml_rejects_unsupported_syntax_with_line_numbers(self) -> None:
+        with self.assertRaises(ConfigParseError) as ctx_block:
+            parse_simple_yaml("project_name: demo\ndesc: |\n  hello\n")
+        self.assertEqual(ctx_block.exception.line_number, 2)
+
+        with self.assertRaises(ConfigParseError) as ctx_folded:
+            parse_simple_yaml("project_name: demo\ndesc: >-\n  hello\n")
+        self.assertEqual(ctx_folded.exception.line_number, 2)
+
+        with self.assertRaises(ConfigParseError) as ctx_tab:
+            parse_simple_yaml("project_name: demo\nguardrails:\n\tmax_files: 3\n")
+        self.assertEqual(ctx_tab.exception.line_number, 3)
+
+        with self.assertRaises(ConfigParseError) as ctx_flow:
+            parse_simple_yaml("project_name: demo\nitems: [\n  1,\n  2\n]\n")
+        self.assertEqual(ctx_flow.exception.line_number, 2)
+
+        with self.assertRaises(ConfigParseError) as ctx_trailing:
+            parse_simple_yaml("project_name: demo\n  stray_indent: true\n")
+        self.assertEqual(ctx_trailing.exception.line_number, 2)
+
+    def test_parse_yaml_uses_optional_pyyaml_when_installed(self) -> None:
+        fake_yaml = types.ModuleType("yaml")
+        called = {"count": 0}
+
+        def fake_safe_load(text: str) -> dict:
+            called["count"] += 1
+            return {"project_name": "from-pyyaml", "raw_len": len(text)}
+
+        fake_yaml.safe_load = fake_safe_load  # type: ignore[attr-defined]
+        prev = sys.modules.get("yaml")
+        sys.modules["yaml"] = fake_yaml
+        try:
+            data = parse_yaml("project_name: test\n")
+            self.assertEqual(called["count"], 1)
+            self.assertEqual(data["project_name"], "from-pyyaml")
+        finally:
+            if prev is None:
+                sys.modules.pop("yaml", None)
+            else:
+                sys.modules["yaml"] = prev
 
     def test_parse_simple_yaml_nested_structures(self) -> None:
         raw = """

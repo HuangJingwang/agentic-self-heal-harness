@@ -40,6 +40,23 @@ class RedactorAndEvidenceTests(unittest.TestCase):
         self.assertIn("<HOME>/workspace/app.py", redacted)
         self.assertIn("[REDACTED:PRIVATE_KEY]", redacted)
 
+    def test_secret_redactor_scrubs_extended_tokens_and_db_urls(self) -> None:
+        redactor = SecretRedactor()
+        fake_google = "AIza" + "SyB1234567890abcdef1234567890ABCDEF"
+        fake_slack = "xoxb-" + "9876543210-abcdef123456"
+        fake_pypi = "pypi-" + "AgEIcHlwaS5vcmcCJD1234567890abcdef"
+        fake_npm = "npm_" + "1234567890abcdefghij1234567890"
+        fake_pg = "postgres://" + "svcuser:topsecret" + "@" + "example.com:5432/app"
+        raw = f"{fake_google}\n{fake_slack}\n{fake_pypi}\n{fake_npm}\n{fake_pg}\n"
+        cleaned = redactor.redact_text(raw)
+        for token in (fake_google, fake_slack, fake_pypi, fake_npm, "topsecret"):
+            self.assertNotIn(token, cleaned)
+        self.assertIn("[REDACTED:GOOGLE_KEY]", cleaned)
+        self.assertIn("[REDACTED:SLACK_TOKEN]", cleaned)
+        self.assertIn("[REDACTED:PYPI_TOKEN]", cleaned)
+        self.assertIn("[REDACTED:NPM_TOKEN]", cleaned)
+        self.assertIn("[REDACTED:USER]:[REDACTED:PASS]@", cleaned)
+
     def test_secret_redactor_scrubs_nested_dict_values(self) -> None:
         redactor = SecretRedactor()
         payload = {

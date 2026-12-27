@@ -47,6 +47,26 @@ DEFAULT_REDACTION_PATTERNS: Tuple[Tuple[str, Pattern[str], str], ...] = (
         "[REDACTED:AWS_KEY]",
     ),
     (
+        "google_api_key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        "[REDACTED:GOOGLE_KEY]",
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+        "[REDACTED:SLACK_TOKEN]",
+    ),
+    (
+        "pypi_token",
+        re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b"),
+        "[REDACTED:PYPI_TOKEN]",
+    ),
+    (
+        "npm_token",
+        re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+        "[REDACTED:NPM_TOKEN]",
+    ),
+    (
         "kv_secret",
         re.compile(
             r"""(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|csrf[_-]?token|password|passwd|private[_-]?token|x-antigravity-csrf-token)\b(\s*[:=]\s*["']?)([^\s"',;}{]{6,})(["']?)"""
@@ -55,7 +75,9 @@ DEFAULT_REDACTION_PATTERNS: Tuple[Tuple[str, Pattern[str], str], ...] = (
     ),
     (
         "url_userinfo",
-        re.compile(r"(https?://)([^:@\s/]+):([^@\s/]+)@"),
+        re.compile(
+            r"((?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://)([^:@\s/]+):([^@\s/]+)@"
+        ),
         r"\1[REDACTED:USER]:[REDACTED:PASS]@",
     ),
 )

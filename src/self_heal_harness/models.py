@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import shlex
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 
@@ -306,7 +307,11 @@ class GuardrailPolicy:
         r"(^|/)\.github/workflows/",
         r"(^|/)\.gitlab-ci\.yml$",
         r"(^|/)Jenkinsfile$",
-        r"secret|credential|password|keystore|\.pfx$|\.pem$|\.key$",
+        r"(^|/)secrets?/",
+        r"(^|/)[^/]*secret[^/]*$",
+        r"(^|/)credentials?\.[^/]+$",
+        r"(^|/)(?:id_rsa|id_ed25519|keystore|\.npmrc|\.pypirc)(\.|$)",
+        r"\.(?:pfx|p12|pem|key|jks)$",
         r"(^|/)scripts/deploy-",
     )
 
@@ -347,6 +352,7 @@ class DiffStats:
     guardrail_passed: bool = True
     violations: Tuple[str, ...] = ()
     unified_diff: str = ""
+    diff_truncated: bool = False
 
     @property
     def file_count(self) -> int:
@@ -368,6 +374,7 @@ class DiffStats:
             "guardrail_passed": self.guardrail_passed,
             "violations": list(self.violations),
             "unified_diff": self.unified_diff,
+            "diff_truncated": self.diff_truncated,
         }
 
     @classmethod
@@ -383,6 +390,7 @@ class DiffStats:
             guardrail_passed=bool(raw.get("guardrail_passed", True)),
             violations=_as_str_tuple(raw.get("violations")),
             unified_diff=str(raw.get("unified_diff", "")),
+            diff_truncated=bool(raw.get("diff_truncated", False)),
         )
 
 
@@ -540,6 +548,7 @@ class HealTicket:
     occurrences: int = 1
     branch_name: str = ""
     base_ref: str = ""
+    base_sha: str = ""
     worktree_path: str = ""
     fix_commit: str = ""
     adapter_name: str = ""
@@ -571,6 +580,7 @@ class HealTicket:
             "occurrences": self.occurrences,
             "branch_name": self.branch_name,
             "base_ref": self.base_ref,
+            "base_sha": self.base_sha,
             "worktree_path": self.worktree_path,
             "fix_commit": self.fix_commit,
             "adapter_name": self.adapter_name,
@@ -602,6 +612,7 @@ class HealTicket:
             occurrences=int(raw.get("occurrences", 1)),
             branch_name=str(raw.get("branch_name", "")),
             base_ref=str(raw.get("base_ref", "")),
+            base_sha=str(raw.get("base_sha", "")),
             worktree_path=str(raw.get("worktree_path", "")),
             fix_commit=str(raw.get("fix_commit", "")),
             adapter_name=str(raw.get("adapter_name", "")),
@@ -666,6 +677,36 @@ class LedgerEvent:
 
 
 @dataclass(frozen=True)
+class WorktreeBootstrapConfig:
+    """Optional dependency symlinks and setup commands applied to provisioned worktrees."""
+
+    symlink_paths: Tuple[str, ...] = ()
+    setup_commands: Tuple[Tuple[str, ...], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "symlink_paths": list(self.symlink_paths),
+            "setup_commands": [list(cmd) for cmd in self.setup_commands],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Optional[Mapping[str, Any]]) -> WorktreeBootstrapConfig:
+        if not raw:
+            return cls()
+        raw_cmds = raw.get("setup_commands") or ()
+        parsed_cmds = []
+        for item in raw_cmds:
+            if isinstance(item, str) and item.strip():
+                parsed_cmds.append(tuple(shlex.split(item)))
+            elif isinstance(item, (list, tuple)) and item:
+                parsed_cmds.append(tuple(str(part) for part in item))
+        return cls(
+            symlink_paths=_as_str_tuple(raw.get("symlink_paths")),
+            setup_commands=tuple(parsed_cmds),
+        )
+
+
+@dataclass(frozen=True)
 class HarnessConfig:
     """Top-level configuration loaded from harness.yaml or harness.json."""
 
@@ -678,8 +719,11 @@ class HarnessConfig:
     checks: Tuple[CheckSpec, ...] = ()
     guardrails: GuardrailPolicy = field(default_factory=GuardrailPolicy)
     circuit_breaker: CircuitBreakerConfig = field(default_factory=CircuitBreakerConfig)
+    worktree_bootstrap: WorktreeBootstrapConfig = field(default_factory=WorktreeBootstrapConfig)
     keep_worktree_for_review: bool = True
     commit_verified_fix: bool = True
+    allow_dirty: bool = False
+    reverify_all_required: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -692,8 +736,11 @@ class HarnessConfig:
             "checks": [c.to_dict() for c in self.checks],
             "guardrails": self.guardrails.to_dict(),
             "circuit_breaker": self.circuit_breaker.to_dict(),
+            "worktree_bootstrap": self.worktree_bootstrap.to_dict(),
             "keep_worktree_for_review": self.keep_worktree_for_review,
             "commit_verified_fix": self.commit_verified_fix,
+            "allow_dirty": self.allow_dirty,
+            "reverify_all_required": self.reverify_all_required,
         }
 
     @classmethod
@@ -709,6 +756,9 @@ class HarnessConfig:
             checks=checks,
             guardrails=GuardrailPolicy.from_dict(raw.get("guardrails")),
             circuit_breaker=CircuitBreakerConfig.from_dict(raw.get("circuit_breaker")),
+            worktree_bootstrap=WorktreeBootstrapConfig.from_dict(raw.get("worktree_bootstrap")),
             keep_worktree_for_review=bool(raw.get("keep_worktree_for_review", True)),
             commit_verified_fix=bool(raw.get("commit_verified_fix", True)),
+            allow_dirty=bool(raw.get("allow_dirty", False)),
+            reverify_all_required=bool(raw.get("reverify_all_required", True)),
         )
