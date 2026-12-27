@@ -3,7 +3,12 @@
 > **零第三方核心依赖、MIT 协议开源的通用工程自愈框架：**  
 > **自动验证 → 不可变证据归档 → 确定性故障归因 → 隔离 `git worktree` 派发 AI 修复 → 复验与护栏校验 → 追加式账本防循环熔断。**
 
-[English](README.md) | 简体中文
+[![CI](https://github.com/HuangJingwang/agentic-self-heal-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/HuangJingwang/agentic-self-heal-harness/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HuangJingwang/agentic-self-heal-harness?color=2d56c8)](https://github.com/HuangJingwang/agentic-self-heal-harness/releases/latest)
+
+[English](README.md) | 简体中文 · [架构深度拆解（博客）](https://www.asterh.me/posts/agentic-self-heal-harness-design)
+
+![Agentic Self-Heal Harness Studio 控制台实景](docs/assets/studio-preview.png)
 
 ---
 
@@ -21,7 +26,7 @@
 3. **确定性归因与指纹引擎（`triage.py`）**：剥离时间戳、UUID、随机临时路径与行号抖动，生成跨运行稳定的 `FailureFingerprint`，归类为 `code_bug` / `contract_drift` / `flaky_env` / `config_error` / `design_escalation`，并结合历史复发频率决定自动派发或升级人工决策。
 4. **真实 Git Worktree 隔离管理（`worktree.py`）**：为每张工单创建独立 `autofix/<ticket_id>` 分支与独立 `git worktree` 目录（支持 `worktree_bootstrap` 自动软链 `.venv`/`node_modules` 与初始化命令），通过 `git -c core.quotepath=false status --porcelain -uall` 彻底封堵未跟踪子目录绕过，要求复验必须存在真实代码改动并回归全量必需检查，**绝不污染主工作区与 `main` 分支**。
 5. **跨进程追加式审计账本与多层熔断器（`ledger.py` + `io_utils.py`）**：基于 `fcntl.flock` / `msvcrt.locking` 跨进程文件锁与 `fsync` 原子写实现严格状态机与原子占槽（`queued → running → verifying → pending_review | resolved | needs_decision | circuit_broken`），内置单指纹最大尝试次数、冷却窗口、全局预算上限与基于单调事件序号的修复后复发熔断。
-6. **零依赖安全加固 Studio Web 控制台（`server.py` + `web/`）**：符合 WCAG AA（≥ 4.5:1）对比度的暗/亮双主题、顶部 KPI Strip、可横向滚动 30 次健康时间轴、证据包检查器、带文件头/行号/截断提示与一键复制 `git checkout` 的 Diff 审阅器（含 `Approve` / `Reject` + Note）、非 Demo 模式自动切换 `Run Heal Cycle` 并以 `403` 禁用 Demo 接口、全站 POST 三层抗 CSRF/DNS-Rebinding 防护与读写锁分离。
+6. **反思式重试、反测试作弊与 OTel Trace 控制台（`orchestrator.py` + `server.py` + `web/`）**：第 2 次及以上重试自动注入脱敏后的前次失败反思（Prior Attempt Critique）；Diff 护栏拦截净删除断言以及 `@unittest.skip` / `pytest.mark.skip` / `xfail` / `.skip(` / `#[ignore]` 绕过；提供亮/暗双主题暖纸编辑台风格 Studio、运行基线对比（`/api/runs/<id>/compare`）与 OpenTelemetry GenAI Span 导出（`/api/runs/<id>/otel`）。
 
 ---
 

@@ -3,11 +3,15 @@
 > **Zero-dependency engineering harness for safe, auditable AI self-healing:**  
 > **Verify → Archive Immutable Evidence → Deterministic Triage → Isolated `git worktree` Dispatch → Re-Verify → Ledger Circuit Breaker.**
 
+[![CI](https://github.com/HuangJingwang/agentic-self-heal-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/HuangJingwang/agentic-self-heal-harness/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HuangJingwang/agentic-self-heal-harness?color=2d56c8)](https://github.com/HuangJingwang/agentic-self-heal-harness/releases/latest)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](#60-second-quickstart)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20stdlib%20only-brightgreen.svg)](#why-agentic-self-heal-harness)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) · [Architecture Deep Dive (Blog)](https://www.asterh.me/posts/agentic-self-heal-harness-design)
+
+![Agentic Self-Heal Harness Studio Console](docs/assets/studio-preview.png)
 
 ---
 
@@ -25,7 +29,8 @@ Wiring an AI coding agent directly to CI failures without guardrails fails in th
 - **Deterministic Triage & Fingerprinting (`triage.py`)**: strips timestamps, UUIDs, temp paths, and line jitter to compute stable failure fingerprints, classifying failures into `code_bug`, `contract_drift`, `flaky_env`, `config_error`, or `design_escalation`.
 - **Real Git Worktree Isolation (`worktree.py`)**: spawns a dedicated `autofix/<ticket_id>` branch inside an isolated `git worktree` (with optional `worktree_bootstrap` dependency symlinks & setup commands), inspects full `-uall` untracked files against blast-radius guardrails, and **never touches `main`**.
 - **Append-Only Audit Ledger & Multi-Layer Circuit Breaker (`ledger.py`)**: strict FSM (`queued → running → verifying → pending_review | resolved | needs_decision | circuit_broken`) protected by cross-process file locks (`flock`/`msvcrt`) + `fsync` atomic writes, with per-fingerprint attempt caps, cooldown windows, global dispatch budgets, and post-fix recurrence escalation.
-- **Zero-Dependency Studio Web Console (`server.py` + `web/`)**: WCAG AA dark/light dual-theme UI with a 30-run health timeline, redacted evidence inspector, per-file line-numbered unified diff review, circuit-breaker budget monitor, hardened CSRF/DNS-rebinding protection, and sandboxed demo mode.
+- **Reflexion Retry Critique & Anti-Skip Guardrail (`orchestrator.py` + `worktree.py`)**: injects sanitized prior-attempt failure critiques into retry prompts (`attempt >= 2`) and rejects patches that weaken tests via net assertion removal or `@unittest.skip` / `@pytest.mark.skip` / `xfail` / `.skip(` / `#[ignore]` bypasses.
+- **Zero-Dependency Studio Web Console & OTel GenAI Export (`server.py` + `web/`)**: warm editorial Studio UI (light/dark dual themes, strict `script-src 'self'` CSP), 30-run health timeline, run-to-run regression diff (`/api/runs/<id>/compare?base=<id>`), OpenTelemetry GenAI span tree export (`/api/runs/<id>/otel`), per-file unified diff review, and hardened CSRF/DNS-rebinding protection.
 
 ---
 
@@ -129,10 +134,10 @@ All adapters implement the minimal `AgentAdapter` protocol, execute inside the i
 
 ## Roadmap
 
+- [x] OpenTelemetry GenAI trace export (`GET /api/runs/<id>/otel`) & run-to-run regression diff (`GET /api/runs/<id>/compare`)
 - [ ] Optional GitHub PR / GitLab MR exporter plugin (strictly opt-in, draft-only by default)
 - [ ] Pluggable SARIF / JUnit XML report importers for `VerificationRunner`
 - [ ] Multi-repository workspace graph profiles for cross-service verification
-- [ ] OpenTelemetry trace correlation hooks for `EvidenceBundle`
 
 ## License
 
