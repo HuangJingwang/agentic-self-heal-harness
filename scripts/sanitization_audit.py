@@ -2,12 +2,15 @@
 """Repository sanitization & secret-leakage audit scanner (zero external dependencies).
 
 Scans tracked/source files for:
-  - Private keys, cloud/VCS tokens, JWTs, and hardcoded bearer/API credentials
+  - Private keys, cloud/VCS/package/Slack tokens, DB URLs with credentials, JWTs, Bearer/API credentials
   - Local developer machine home paths (/Users/<user>/, /home/<user>/, C:\\Users\\<user>\\)
   - Private RFC1918 IPv4 addresses (10/8, 172.16/12, 192.168/16)
   - Internal corporate/intranet domains (.corp, .internal, .intranet, .lan, .private)
   - Real email addresses outside safe RFC2606 example domains
   - Optional custom forbidden terms supplied via `--deny`, `--blocklist`, or `HARNESS_SANITIZE_DENY`
+
+Per-rule inline exemptions MUST explicitly specify the rule name:
+    `# sanitize-allow:<rule_name>` (bare `sanitize-allow` without a rule name is ignored).
 
 Usage:
     python3 scripts/sanitization_audit.py
@@ -78,6 +81,9 @@ SAFE_PLACEHOLDER_USERS: Set[str] = {
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 
+# Require explicit rule-scoped exemption comments: `# sanitize-allow:<rule_name>` (or comma-separated rules).
+_ALLOW_COMMENT_RE = re.compile(r"(?:#|//|<!--)\s*sanitize-allow:([A-Za-z0-9_,-]+)")
+
 _RULES: Tuple[Tuple[str, Pattern[str], str], ...] = (
     (
         "private_key_header",
@@ -88,6 +94,33 @@ _RULES: Tuple[Tuple[str, Pattern[str], str], ...] = (
         "aws_access_key",
         re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
         "AWS access key ID pattern detected",
+    ),
+    (
+        "google_api_key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        "Google API key ('AIza...') pattern detected",
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+        "Slack API token ('xox*-...') pattern detected",
+    ),
+    (
+        "pypi_token",
+        re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b"),
+        "PyPI API token ('pypi-...') pattern detected",
+    ),
+    (
+        "npm_token",
+        re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+        "npm access token ('npm_...') pattern detected",
+    ),
+    (
+        "db_url_credentials",
+        re.compile(
+            r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:@/\s]+:[^@/\s]+@[^\s\"']+"
+        ),
+        "Database/broker URL with embedded credentials detected",
     ),
     (
         "github_token",
@@ -152,6 +185,16 @@ class AuditFinding:
         }
 
 
+def _allowed_rules_for_line(line: str) -> Set[str]:
+    allowed: Set[str] = set()
+    for match in _ALLOW_COMMENT_RE.finditer(line):
+        for token in match.group(1).split(","):
+            rule = token.strip()
+            if rule:
+                allowed.add(rule)
+    return allowed
+
+
 def iter_candidate_files(root: Path) -> Iterable[Path]:
     for dirpath, dirnames, filenames in os.walk(str(root)):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(".egg-info"))
@@ -189,10 +232,11 @@ def scan_repository(
         text = raw.decode("utf-8", errors="replace")
 
         for line_no, line in enumerate(text.splitlines(), start=1):
-            if "sanitize-allow" in line:
-                continue
+            allowed_rules = _allowed_rules_for_line(line)
 
             for rule_name, rx, msg in _RULES:
+                if rule_name in allowed_rules:
+                    continue
                 match = rx.search(line)
                 if not match:
                     continue
@@ -210,20 +254,21 @@ def scan_repository(
                     )
                 )
 
-            for em in _EMAIL_RE.finditer(line):
-                domain = em.group(1).lower()
-                if domain not in SAFE_EMAIL_DOMAINS:
-                    findings.append(
-                        AuditFinding(
-                            file=rel,
-                            line=line_no,
-                            rule="non_example_email",
-                            message=f"Email outside safe example domains: @{domain}",
-                            snippet=line.strip()[:160],
+            if "non_example_email" not in allowed_rules:
+                for em in _EMAIL_RE.finditer(line):
+                    domain = em.group(1).lower()
+                    if domain not in SAFE_EMAIL_DOMAINS:
+                        findings.append(
+                            AuditFinding(
+                                file=rel,
+                                line=line_no,
+                                rule="non_example_email",
+                                message=f"Email outside safe example domains: @{domain}",
+                                snippet=line.strip()[:160],
+                            )
                         )
-                    )
 
-            if normalized_terms:
+            if normalized_terms and "custom_denylist" not in allowed_rules:
                 lower_line = line.lower()
                 for term in normalized_terms:
                     if term in lower_line:

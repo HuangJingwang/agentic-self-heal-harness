@@ -1,5 +1,9 @@
 """Built-in reproducible Git Worktree E2E Demo Sandbox.
 
+Single source of truth backed by the packaged `self_heal_harness/demo_templates/` directory
+(kept byte-for-byte identical with `examples/demo_service/`), guaranteeing cross-platform
+behavior on Linux, macOS, and Windows — both from a git clone and from an installed wheel.
+
 Used by:
   1. `examples/run_e2e_demo.py`
   2. `heal-harness demo run`
@@ -8,11 +12,12 @@ Used by:
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Union
 
 from self_heal_harness.adapters import RuleBasedDemoAdapter
 from self_heal_harness.config import load_config
@@ -24,218 +29,44 @@ from self_heal_harness.models import (
 )
 from self_heal_harness.orchestrator import CycleReport, HarnessOrchestrator
 
-# Embedded fallback template so `heal-harness demo run` also works when installed via wheel without `examples/`.
-_EMBEDDED_CALCULATOR_PY = '''"""Tiered usage billing calculator with discount and tax rounding."""
-
-from __future__ import annotations
-
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class BillingPlan:
-    plan_id: str
-    base_fee: float
-    included_units: int
-    overage_unit_price: float
-    currency: str = "USD"
-
-
-@dataclass(frozen=True)
-class InvoiceQuote:
-    plan_id: str
-    units: int
-    overage_units: int
-    subtotal: float
-    discounted_subtotal: float
-    tax: float
-    total: float
-    currency: str = "USD"
-
-
-def calculate_invoice(
-    units: int,
-    plan: BillingPlan,
-    *,
-    discount_rate: float = 0.0,
-    tax_rate: float = 0.08,
-) -> InvoiceQuote:
-    if units < 0:
-        raise ValueError("units must be non-negative")
-    if not (0.0 <= discount_rate < 1.0):
-        raise ValueError("discount_rate must be within [0.0, 1.0)")
-    if not (0.0 <= tax_rate <= 0.5):
-        raise ValueError("tax_rate must be within [0.0, 0.5]")
-
-    overage_units = max(0, units - plan.included_units)
-    subtotal = round(plan.base_fee + overage_units * plan.overage_unit_price, 2)
-    discounted = subtotal * (1.0 - discount_rate)
-    discounted_subtotal = round(discounted, 2)
-    tax = round(discounted_subtotal * tax_rate, 2)
-    total = round(discounted_subtotal + tax, 2)
-
-    return InvoiceQuote(
-        plan_id=plan.plan_id,
-        units=units,
-        overage_units=overage_units,
-        subtotal=subtotal,
-        discounted_subtotal=discounted_subtotal,
-        tax=tax,
-        total=total,
-        currency=plan.currency,
-    )
-'''
-
-_EMBEDDED_RATE_LIMITER_PY = '''"""Deterministic token-bucket rate limiter."""
-
-from __future__ import annotations
-
-import time
-from typing import Callable
-
-
-class TokenBucketRateLimiter:
-    def __init__(self, capacity: float, refill_per_sec: float, *, clock: Callable[[], float] = time.monotonic) -> None:
-        self.capacity = float(capacity)
-        self.refill_per_sec = float(refill_per_sec)
-        self._clock = clock
-        self.tokens = float(capacity)
-        self._last_ts = float(self._clock())
-
-    def _refill(self) -> None:
-        now = float(self._clock())
-        elapsed = max(0.0, now - self._last_ts)
-        self._last_ts = now
-        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_sec)
-
-    def allow(self, cost: float = 1.0) -> bool:
-        self._refill()
-        if self.tokens >= cost:
-            self.tokens -= cost
-            return True
-        return False
-
-    def remaining(self) -> float:
-        self._refill()
-        return round(self.tokens, 4)
-'''
-
-_EMBEDDED_APP_PY = '''"""Minimal JSON payload formatter for billing quote contract checks."""
-
-from __future__ import annotations
-
-import json
-from typing import Any, Dict
-
-from billing_service.calculator import BillingPlan, InvoiceQuote, calculate_invoice
-
-DEFAULT_PLANS: Dict[str, BillingPlan] = {
-    "starter": BillingPlan(plan_id="starter", base_fee=20.0, included_units=100, overage_unit_price=0.25),
-}
-
-
-def format_quote_payload(quote: InvoiceQuote) -> Dict[str, Any]:
-    return {
-        "schema_version": "billing-quote/v1",
-        "plan_id": quote.plan_id,
-        "units": quote.units,
-        "overage_units": quote.overage_units,
-        "subtotal": quote.subtotal,
-        "discounted_subtotal": quote.discounted_subtotal,
-        "tax": quote.tax,
-        "total": quote.total,
-        "currency": quote.currency,
-    }
-
-
-if __name__ == "__main__":
-    quote = calculate_invoice(140, DEFAULT_PLANS["starter"], discount_rate=0.10, tax_rate=0.08)
-    print(json.dumps(format_quote_payload(quote), indent=2))
-'''
-
-_EMBEDDED_TESTS_PY = '''"""Unit test suite for the demo billing & rate-limiter service."""
-
-from __future__ import annotations
-
-import unittest
-
-from billing_service.app import DEFAULT_PLANS, format_quote_payload
-from billing_service.calculator import BillingPlan, calculate_invoice
-from billing_service.rate_limiter import TokenBucketRateLimiter
-
-
-class FakeClock:
-    def __init__(self, start: float = 0.0) -> None:
-        self.now = start
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
-class BillingServiceTests(unittest.TestCase):
-    def test_base_usage_within_included_units(self) -> None:
-        quote = calculate_invoice(80, DEFAULT_PLANS["starter"], discount_rate=0.0, tax_rate=0.08)
-        self.assertEqual(quote.overage_units, 0)
-        self.assertEqual(quote.total, 21.6)
-
-    def test_overage_and_discount_application(self) -> None:
-        plan = BillingPlan(plan_id="starter", base_fee=20.0, included_units=100, overage_unit_price=0.25)
-        quote = calculate_invoice(140, plan, discount_rate=0.10, tax_rate=0.08)
-        self.assertEqual(quote.overage_units, 40)
-        self.assertEqual(quote.subtotal, 30.0)
-        self.assertEqual(quote.discounted_subtotal, 27.0)
-        self.assertEqual(quote.tax, 2.16)
-        self.assertEqual(quote.total, 29.16)
-
-    def test_contract_payload_schema(self) -> None:
-        quote = calculate_invoice(100, DEFAULT_PLANS["starter"], discount_rate=0.0, tax_rate=0.08)
-        payload = format_quote_payload(quote)
-        self.assertEqual(payload["schema_version"], "billing-quote/v1")
-        self.assertEqual(payload["currency"], "USD")
-        self.assertEqual(payload["total"], 21.6)
-
-    def test_rate_limiter_refill_and_exhaustion(self) -> None:
-        clock = FakeClock(0.0)
-        limiter = TokenBucketRateLimiter(capacity=3.0, refill_per_sec=1.0, clock=clock)
-        self.assertTrue(limiter.allow(1.0))
-        self.assertTrue(limiter.allow(2.0))
-        self.assertFalse(limiter.allow(1.0))
-        clock.advance(2.0)
-        self.assertTrue(limiter.allow(2.0))
-        self.assertEqual(limiter.remaining(), 0.0)
-
-
-if __name__ == "__main__":
-    unittest.main()
-'''
+DEMO_TEMPLATES_DIR = Path(__file__).resolve().parent / "demo_templates"
 
 
 def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={
-            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    env = os.environ.copy()
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
             "GIT_AUTHOR_NAME": "Demo Sandbox",
             "GIT_AUTHOR_EMAIL": "demo@example.com",
             "GIT_COMMITTER_NAME": "Demo Sandbox",
             "GIT_COMMITTER_EMAIL": "demo@example.com",
-        },
+        }
+    )
+    proc = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        env=env,
     )
     return proc.stdout.strip()
 
 
-def _find_demo_service_template() -> Optional[Path]:
-    # Check relative to package root during editable/repo runs.
-    candidate = Path(__file__).resolve().parents[2] / "examples" / "demo_service"
-    if (candidate / "billing_service" / "calculator.py").is_file():
-        return candidate
-    return None
+def get_demo_template_dir() -> Path:
+    """Return the canonical packaged demo service template directory."""
+    if (DEMO_TEMPLATES_DIR / "billing_service" / "calculator.py").is_file():
+        return DEMO_TEMPLATES_DIR
+    # Fallback for unusual source layouts where only examples/demo_service exists.
+    fallback = Path(__file__).resolve().parents[2] / "examples" / "demo_service"
+    if (fallback / "billing_service" / "calculator.py").is_file():
+        return fallback
+    raise FileNotFoundError(
+        f"Demo service templates not found at {DEMO_TEMPLATES_DIR} or {fallback}"
+    )
 
 
 def materialize_demo_repo(target_dir: Union[str, Path]) -> Path:
@@ -245,23 +76,13 @@ def materialize_demo_repo(target_dir: Union[str, Path]) -> Path:
         shutil.rmtree(repo, ignore_errors=True)
     repo.mkdir(parents=True, exist_ok=True)
 
-    template = _find_demo_service_template()
-    if template is not None:
-        shutil.copytree(
-            template,
-            repo,
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".self-heal", ".git"),
-        )
-    else:
-        (repo / "billing_service").mkdir(parents=True, exist_ok=True)
-        (repo / "tests").mkdir(parents=True, exist_ok=True)
-        (repo / "billing_service" / "__init__.py").write_text("", encoding="utf-8")
-        (repo / "billing_service" / "calculator.py").write_text(_EMBEDDED_CALCULATOR_PY, encoding="utf-8")
-        (repo / "billing_service" / "rate_limiter.py").write_text(_EMBEDDED_RATE_LIMITER_PY, encoding="utf-8")
-        (repo / "billing_service" / "app.py").write_text(_EMBEDDED_APP_PY, encoding="utf-8")
-        (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
-        (repo / "tests" / "test_billing_service.py").write_text(_EMBEDDED_TESTS_PY, encoding="utf-8")
+    template = get_demo_template_dir()
+    shutil.copytree(
+        template,
+        repo,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".self-heal", ".git"),
+    )
 
     (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n.self-heal/\n", encoding="utf-8")
     _git(repo, "init", "-b", "main")
@@ -352,9 +173,10 @@ def inject_fixable_bug(repo: Path) -> str:
 
 
 def restore_clean_calculator(repo: Path) -> str:
-    """Restore calculator.py to its clean implementation and commit on main."""
+    """Restore calculator.py from the canonical demo template and commit on main."""
+    canonical_calc = get_demo_template_dir() / "billing_service" / "calculator.py"
     calc_path = repo / "billing_service" / "calculator.py"
-    calc_path.write_text(_EMBEDDED_CALCULATOR_PY, encoding="utf-8")
+    calc_path.write_text(canonical_calc.read_text(encoding="utf-8"), encoding="utf-8")
     _git(repo, "add", "billing_service/calculator.py")
     if _git(repo, "status", "--porcelain"):
         _git(repo, "commit", "-m", "chore(billing): restore clean baseline calculator")
@@ -393,7 +215,7 @@ def run_two_scenario_e2e_demo() -> Dict[str, Any]:
         repo = materialize_demo_repo(root / "demo_repo")
         state_dir = root / "state"
 
-        # Prefer repo's harness.yaml if copied from template, overriding state/breaker settings cleanly.
+        # Prefer repo's harness.yaml copied from canonical template, overriding state/breaker settings cleanly.
         cfg_file = repo / "harness.yaml"
         if cfg_file.is_file():
             loaded = load_config(cfg_file)

@@ -14,5 +14,6 @@ venv/
 htmlcov/
 .DS_Store
 .self-heal/
+.self-heal-studio-demo/
 .heal-worktrees/
 *.log

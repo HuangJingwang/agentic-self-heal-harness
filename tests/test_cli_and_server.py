@@ -1,38 +1,53 @@
-"""Tests for unified CLI commands and zero-dependency Studio Web Console API."""
+"""Tests for unified CLI commands and hardened Studio Web Console API."""
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from self_heal_harness.cli import main as cli_main
-from self_heal_harness.demo_sandbox import inject_fixable_bug, materialize_demo_repo
+from self_heal_harness.demo_sandbox import (
+    inject_fixable_bug,
+    inject_stubborn_conflict,
+    materialize_demo_repo,
+)
 from self_heal_harness.server import HarnessController, create_http_server
 
 
-def _http_json(url: str, method: str = "GET", payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
+def _http_json(
+    url: str,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers: Dict[str, str] = {"X-Harness-Client": "test-suite"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 class CliAndServerTests(unittest.TestCase):
-    def test_cli_lifecycle_init_verify_heal_tickets_ledger_review(self) -> None:
+    def test_cli_lifecycle_init_verify_heal_tickets_ledger_review_breaker_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             init_dir = root / "scaffold"
@@ -78,6 +93,41 @@ class CliAndServerTests(unittest.TestCase):
             self.assertEqual(rc_rev, 0)
             self.assertEqual(json.loads(buf.getvalue())["status"], "resolved")
 
+            # Clean up resolved worktree via `worktree cleanup`
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_cln = cli_main(["worktree", "cleanup", "--config", cfg, "--repo", str(repo), "--json"])
+            self.assertEqual(rc_cln, 0)
+            self.assertEqual(json.loads(buf.getvalue())["count"], 1)
+
+    def test_cli_heal_exit_codes_and_breaker_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = materialize_demo_repo(Path(tmp) / "demo_repo")
+            cfg = str(repo / "harness.yaml")
+            inject_stubborn_conflict(repo)
+
+            # Attempt 1 fails within budget -> exit code 1
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = cli_main(["heal", "--config", cfg, "--repo", str(repo), "--json"])
+            self.assertEqual(rc1, 1)
+
+            # Attempt 2 trips circuit breaker -> exit code 2
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main(["heal", "--config", cfg, "--repo", str(repo), "--json"])
+            self.assertEqual(rc2, 2)
+            fp = json.loads(buf2.getvalue())["outcomes"][0]["ticket"]["fingerprint"]
+
+            # `breaker reset` re-opens budget and queues ticket
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc_rst = cli_main(
+                    ["breaker", "reset", "--config", cfg, "--repo", str(repo), "--fingerprint", fp, "--global", "--json"]
+                )
+            self.assertEqual(rc_rst, 0)
+            self.assertFalse(json.loads(buf3.getvalue())["breaker"]["is_open"])
+
     def test_cli_demo_run(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -96,11 +146,15 @@ class CliAndServerTests(unittest.TestCase):
             thread.start()
             base = f"http://127.0.0.1:{port}"
             try:
-                # Static UI serves index.html
+                # Static UI serves index.html with security headers
                 with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
                     html = resp.read().decode("utf-8")
                     self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                    self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy") or "")
                     self.assertIn("Agentic Self-Heal Harness", html)
+                    self.assertIn("btnRunHeal", html)
 
                 # Verify clean baseline
                 ver = _http_json(f"{base}/api/verify", method="POST", payload={})
@@ -157,14 +211,177 @@ class CliAndServerTests(unittest.TestCase):
                     _http_json(f"{base}/api/tickets/TKT-DOES-NOT-EXIST")
                 self.assertEqual(ctx_404.exception.code, 404)
 
-                # Static assets (CSS + JS) are served cleanly
+                # Static assets (CSS + JS) are served cleanly with UI upgrades intact
                 with urllib.request.urlopen(f"{base}/styles.css", timeout=5) as css_resp:
+                    css_text = css_resp.read().decode("utf-8")
                     self.assertEqual(css_resp.status, 200)
-                    self.assertIn("--accent", css_resp.read().decode("utf-8"))
+                    self.assertIn("--accent-solid", css_text)
+                    self.assertIn("@media (max-width: 720px)", css_text)
+                    self.assertIn("min-width: max-content", css_text)
                 with urllib.request.urlopen(f"{base}/app.js", timeout=5) as js_resp:
+                    js_text = js_resp.read().decode("utf-8")
                     self.assertEqual(js_resp.status, 200)
-                    self.assertIn("inject-fixable", js_resp.read().decode("utf-8"))
+                    self.assertIn("X-Harness-Client", js_text)
+                    self.assertIn("btnRejectTicket", js_text)
+                    self.assertIn("btnCopyCheckout", js_text)
             finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_web_api_security_demo_gate_csrf_dns_rebinding_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = materialize_demo_repo(Path(tmp) / "real_repo")
+            # Non-demo mode pointing at a real repo with harness.yaml
+            ctrl = HarnessController(
+                repo_root=repo,
+                config_path=repo / "harness.yaml",
+                state_dir=repo / ".self-heal",
+                demo_mode=False,
+            )
+            self.assertFalse(ctrl.demo_mode)
+            server, _ = create_http_server(host="127.0.0.1", port=0, controller=ctrl)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1) Demo endpoints MUST return 403 demo_endpoints_disabled outside demo_mode!
+                for ep in ("/api/demo/reset", "/api/demo/inject-fixable", "/api/demo/inject-stubborn"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_demo:
+                        _http_json(f"{base}{ep}", method="POST", payload={})
+                    self.assertEqual(ctx_demo.exception.code, 403)
+                    err_body = json.loads(ctx_demo.exception.read().decode("utf-8"))
+                    self.assertEqual(err_body["error"], "demo_endpoints_disabled")
+
+                # 2) Missing X-Harness-Client header -> 403
+                req_no_hdr = urllib.request.Request(
+                    f"{base}/api/verify",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_no_hdr:
+                    urllib.request.urlopen(req_no_hdr, timeout=5)
+                self.assertEqual(ctx_no_hdr.exception.code, 403)
+
+                # 3) Wrong Content-Type -> 415
+                req_bad_ct = urllib.request.Request(
+                    f"{base}/api/verify",
+                    data=b"{}",
+                    headers={"Content-Type": "text/plain", "X-Harness-Client": "studio-web"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_ct:
+                    urllib.request.urlopen(req_bad_ct, timeout=5)
+                self.assertEqual(ctx_ct.exception.code, 415)
+
+                # 4) Cross-origin Origin header -> 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx_orig:
+                    _http_json(
+                        f"{base}/api/verify",
+                        method="POST",
+                        payload={},
+                        extra_headers={"Origin": "https://attacker.example"},
+                    )
+                self.assertEqual(ctx_orig.exception.code, 403)
+
+                # 5) Sec-Fetch-Site: cross-site -> 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx_sfs:
+                    _http_json(
+                        f"{base}/api/verify",
+                        method="POST",
+                        payload={},
+                        extra_headers={"Sec-Fetch-Site": "cross-site"},
+                    )
+                self.assertEqual(ctx_sfs.exception.code, 403)
+
+                # 6) Evil Host header (DNS Rebinding) -> 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/verify",
+                    body=b"{}",
+                    headers={
+                        "Host": "evil.example",
+                        "Content-Type": "application/json",
+                        "X-Harness-Client": "studio-web",
+                    },
+                )
+                rebinding_resp = conn.getresponse()
+                self.assertEqual(rebinding_resp.status, 403)
+                conn.close()
+
+                # 7) Malformed JSON -> 400
+                req_bad_json = urllib.request.Request(
+                    f"{base}/api/verify",
+                    data=b"{not-json",
+                    headers={"Content-Type": "application/json", "X-Harness-Client": "studio-web"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    urllib.request.urlopen(req_bad_json, timeout=5)
+                self.assertEqual(ctx_400.exception.code, 400)
+
+                # 8) Oversized Content-Length (> 1 MiB) -> 413
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn2.putrequest("POST", "/api/verify")
+                conn2.putheader("Host", f"127.0.0.1:{port}")
+                conn2.putheader("Content-Type", "application/json")
+                conn2.putheader("X-Harness-Client", "studio-web")
+                conn2.putheader("Content-Length", str(2 * 1024 * 1024))
+                conn2.endheaders()
+                resp_413 = conn2.getresponse()
+                self.assertEqual(resp_413.status, 413)
+                conn2.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_web_api_nonblocking_reads_and_409_during_active_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = HarnessController(repo_root=tmp, state_dir=Path(tmp) / "state", demo_mode=True)
+            started = threading.Event()
+            release = threading.Event()
+            orig_run_verify = ctrl.orchestrator.run_verify
+
+            def slow_verify(*args: Any, **kwargs: Any):
+                started.set()
+                release.wait(timeout=5.0)
+                return orig_run_verify(*args, **kwargs)
+
+            ctrl.orchestrator.run_verify = slow_verify  # type: ignore[method-assign]
+            server, _ = create_http_server(host="127.0.0.1", port=0, controller=ctrl)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                bg_result: Dict[str, Any] = {}
+
+                def run_first() -> None:
+                    bg_result["res"] = _http_json(f"{base}/api/verify", method="POST", payload={})
+
+                t1 = threading.Thread(target=run_first)
+                t1.start()
+                self.assertTrue(started.wait(timeout=3.0))
+
+                # GET /api/overview MUST respond immediately while verify holds _exec_lock!
+                t0 = time.perf_counter()
+                ov = _http_json(f"{base}/api/overview")
+                elapsed = time.perf_counter() - t0
+                self.assertTrue(ov["busy"])
+                self.assertLess(elapsed, 1.5)
+
+                # Concurrent POST /api/verify MUST return HTTP 409 Conflict!
+                with self.assertRaises(urllib.error.HTTPError) as ctx_409:
+                    _http_json(f"{base}/api/verify", method="POST", payload={})
+                self.assertEqual(ctx_409.exception.code, 409)
+
+                release.set()
+                t1.join(timeout=10.0)
+                self.assertTrue(bg_result["res"]["ok"])
+            finally:
+                release.set()
                 server.shutdown()
                 server.server_close()
 
@@ -186,6 +403,47 @@ class CliAndServerTests(unittest.TestCase):
                         payload={"action": "invalid_action"},
                     )
                 self.assertEqual(ctx_400.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_web_api_token_mode_and_500_secret_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = HarnessController(
+                repo_root=tmp,
+                state_dir=Path(tmp) / "state",
+                demo_mode=True,
+                api_token="launch-secret-token-42",
+            )
+            secret = "sk-" + "1234567890abcdef12345678"
+
+            def exploding_verify() -> Dict[str, Any]:
+                raise RuntimeError(f"boom while calling {secret}")
+
+            ctrl.trigger_verify = exploding_verify  # type: ignore[method-assign]
+            server, _ = create_http_server(host="127.0.0.1", port=0, controller=ctrl)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Without X-Harness-Token -> 403
+                with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                    _http_json(f"{base}/api/verify", method="POST", payload={})
+                self.assertEqual(ctx_403.exception.code, 403)
+
+                # With valid X-Harness-Token -> triggers 500 with redacted secret
+                with self.assertRaises(urllib.error.HTTPError) as ctx_500:
+                    _http_json(
+                        f"{base}/api/verify",
+                        method="POST",
+                        payload={},
+                        extra_headers={"X-Harness-Token": "launch-secret-token-42"},
+                    )
+                self.assertEqual(ctx_500.exception.code, 500)
+                body = json.loads(ctx_500.exception.read().decode("utf-8"))
+                self.assertNotIn(secret, body["error"])
+                self.assertIn("[REDACTED:API_KEY]", body["error"])
             finally:
                 server.shutdown()
                 server.server_close()

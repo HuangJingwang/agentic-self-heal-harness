@@ -11,7 +11,8 @@ from typing import List, Optional
 from self_heal_harness.adapters import create_adapter
 from self_heal_harness.config import init_workspace_config, load_config
 from self_heal_harness.demo_sandbox import run_two_scenario_e2e_demo
-from self_heal_harness.orchestrator import HarnessOrchestrator
+from self_heal_harness.models import TicketStatus
+from self_heal_harness.orchestrator import CycleReport, HarnessOrchestrator
 from self_heal_harness.server import HarnessController, create_http_server
 
 
@@ -26,6 +27,23 @@ def _build_orchestrator(args: argparse.Namespace) -> HarnessOrchestrator:
     adapter_name = getattr(args, "adapter", None) or config.adapter
     adapter = create_adapter(adapter_name, config.adapter_config)
     return HarnessOrchestrator(config=config, repo_root=repo_root, adapter=adapter)
+
+
+def _heal_exit_code(report: CycleReport) -> int:
+    """Return deterministic CLI exit codes for `heal-harness heal`.
+
+    0: All checks passed OR every failed check produced a verified patch (`healed_pending_review`).
+    2: Circuit breaker tripped (`circuit_broken`) or human decision required (`needs_decision`).
+    1: Healing did not converge (`dispatch_failed`, `cooldown_skipped`, `retry_deferred`, etc.).
+    """
+    if not report.outcomes:
+        return 0 if report.bundle.status == "passed" else 1
+    actions = {oc.action_taken for oc in report.outcomes}
+    if actions & {"circuit_broken", "needs_decision"}:
+        return 2
+    if actions == {"healed_pending_review"}:
+        return 0
+    return 1
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -51,10 +69,13 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_heal(args: argparse.Namespace) -> int:
     orch = _build_orchestrator(args)
-    report = orch.run_heal_cycle(max_dispatches=args.max_dispatches)
+    allow_dirty = True if args.allow_dirty else None
+    report = orch.run_heal_cycle(max_dispatches=args.max_dispatches, allow_dirty=allow_dirty)
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
+        for warn in report.warnings:
+            print(f"warning: {warn}", file=sys.stderr)
         print(report.summary)
         for oc in report.outcomes:
             tk = oc.ticket
@@ -64,7 +85,7 @@ def _cmd_heal(args: argparse.Namespace) -> int:
             )
             if tk.decision_summary:
                 print(f"    decision: {tk.decision_summary.splitlines()[0]}")
-    return 0
+    return _heal_exit_code(report)
 
 
 def _cmd_ledger(args: argparse.Namespace) -> int:
@@ -132,6 +153,76 @@ def _cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_breaker_reset(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args)
+    res = orch.reset_circuit_breaker(
+        fingerprint=args.fingerprint or "",
+        reset_global=bool(args.reset_global),
+        note=args.note or "Operator reset via CLI",
+        actor="cli",
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        br = res["breaker"]
+        print(
+            f"Circuit breaker reset recorded ({res['event']['event_id']}): "
+            f"status={'OPEN (' + br['trip_layer'] + ')' if br['is_open'] else 'CLOSED'}, "
+            f"remaining_budget={br['remaining_global_budget']}/{br['max_total_dispatches']}"
+        )
+    return 0
+
+
+def _cmd_worktree_cleanup(args: argparse.Namespace) -> int:
+    orch = _build_orchestrator(args)
+    removed: List[str] = []
+    if args.ticket_id:
+        tk = orch.ledger.get_ticket(args.ticket_id)
+        if tk is not None and tk.worktree_path:
+            wt = Path(tk.worktree_path)
+            orch.worktree_isolator.cleanup(
+                wt,
+                branch_name=tk.branch_name,
+                delete_branch=bool(args.delete_branches),
+            )
+            removed.append(wt.name)
+        else:
+            candidate = orch.worktree_dir / args.ticket_id
+            if candidate.exists():
+                orch.worktree_isolator.cleanup(
+                    candidate,
+                    branch_name=f"autofix/{args.ticket_id.lower()}",
+                    delete_branch=bool(args.delete_branches),
+                )
+                removed.append(candidate.name)
+    else:
+        keep_paths: List[Path] = []
+        if not args.all:
+            # By default keep worktrees for unresolved pending_review tickets unless --all is specified.
+            for tk in orch.ledger.list_tickets():
+                if tk.status == TicketStatus.PENDING_REVIEW and tk.worktree_path:
+                    keep_paths.append(Path(tk.worktree_path))
+        removed = orch.worktree_isolator.cleanup_all(
+            delete_branches=bool(args.delete_branches),
+            keep_paths=keep_paths,
+        )
+
+    payload = {
+        "ok": True,
+        "removed_worktrees": removed,
+        "count": len(removed),
+        "deleted_branches": bool(args.delete_branches),
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if removed:
+            print(f"Cleaned up {len(removed)} isolated worktree(s): {', '.join(removed)}")
+        else:
+            print("No worktrees eligible for cleanup.")
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace) -> int:
     if args.demo_action != "run":
         raise ValueError(f"Unknown demo command: {args.demo_action}")
@@ -159,6 +250,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         config_path=args.config if args.config else None,
         state_dir=args.state_dir if args.state_dir else None,
         demo_mode=args.demo_mode,
+        api_token=args.api_token or "",
     )
     server, _ = create_http_server(host=args.host, port=args.port, controller=ctrl)
     print(f"Agentic Self-Heal Harness Studio Console listening at http://{args.host}:{args.port}")
@@ -194,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_heal.add_argument("--repo", default="", help="Optional repository root directory.")
     p_heal.add_argument("--adapter", default="", help="Override configured adapter (demo|antigravity|codex|claude|shell).")
     p_heal.add_argument("--max-dispatches", type=int, default=3, help="Max agent dispatches in this cycle.")
+    p_heal.add_argument("--allow-dirty", action="store_true", help="Permit running on a dirty main workspace with a warning.")
     p_heal.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_heal.set_defaults(func=_cmd_heal)
 
@@ -224,6 +317,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_rev.set_defaults(func=_cmd_review)
 
+    p_brk = sub.add_parser("breaker", help="Manage the append-only Circuit Breaker.")
+    brk_sub = p_brk.add_subparsers(dest="breaker_action", required=True)
+    p_brk_rst = brk_sub.add_parser("reset", help="Append a breaker_reset audit event and re-queue halted tickets.")
+    p_brk_rst.add_argument("--config", default="harness.yaml", help="Path to harness.yaml or harness.json.")
+    p_brk_rst.add_argument("--repo", default="", help="Optional repository root directory.")
+    p_brk_rst.add_argument("--fingerprint", default="", help="Specific failure fingerprint to reset (omit for all).")
+    p_brk_rst.add_argument("--global", dest="reset_global", action="store_true", help="Also reset global dispatch budget window.")
+    p_brk_rst.add_argument("--note", default="", help="Operator audit note.")
+    p_brk_rst.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_brk_rst.set_defaults(func=_cmd_breaker_reset)
+
+    p_wt = sub.add_parser("worktree", help="Manage isolated autofix git worktrees.")
+    wt_sub = p_wt.add_subparsers(dest="worktree_action", required=True)
+    p_wt_cln = wt_sub.add_parser("cleanup", help="Prune isolated worktree directories (preserves pending_review unless --all).")
+    p_wt_cln.add_argument("--config", default="harness.yaml", help="Path to harness.yaml or harness.json.")
+    p_wt_cln.add_argument("--repo", default="", help="Optional repository root directory.")
+    p_wt_cln.add_argument("--ticket-id", default="", help="Clean up worktree for a specific ticket ID.")
+    p_wt_cln.add_argument("--all", action="store_true", help="Remove all managed worktrees including pending_review.")
+    p_wt_cln.add_argument("--delete-branches", action="store_true", help="Also delete associated autofix/* git branches.")
+    p_wt_cln.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_wt_cln.set_defaults(func=_cmd_worktree_cleanup)
+
     p_demo = sub.add_parser("demo", help="Run the built-in 2-scenario E2E git worktree demo.")
     p_demo.add_argument("demo_action", choices=["run"], help="Demo subcommand.")
     p_demo.add_argument("--json", action="store_true", help="Emit structured JSON summary.")
@@ -236,6 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--repo", default="", help="Optional repository root directory.")
     p_srv.add_argument("--state-dir", default="", help="Optional state directory override.")
     p_srv.add_argument("--demo-mode", action="store_true", help="Launch in isolated interactive demo sandbox mode.")
+    p_srv.add_argument("--api-token", default="", help="Optional token required via X-Harness-Token on POST API requests.")
     p_srv.set_defaults(func=_cmd_serve)
 
     return parser
